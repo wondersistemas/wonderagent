@@ -21,6 +21,7 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 
@@ -296,6 +297,54 @@ class AgentOrchestratorTest {
         assertThat(maxConcurrent.get()).isEqualTo(1);
         assertThat(progressMsgs).anyMatch(m -> m.contains("em andamento"));
         verify(centralClient, times(1)).fetchDesiredState("cliente-abc");
+    }
+
+    @Test
+    void tryRunExclusive_quandoOutroProcessoSeguraLockDeArquivo_bloqueiaExecucaoEIndicaBusy(
+            @org.junit.jupiter.api.io.TempDir Path sharedHome) throws Exception {
+        setField(orchestrator, "agentHome", sharedHome.toString());
+        Path lockFile = sharedHome.resolve(AgentOrchestrator.ORCHESTRATOR_LOCK_FILE);
+
+        // Inicia um segundo processo JVM segurando FileLock exclusivo em .orchestrator.lock
+        String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        Path helperSrc = sharedHome.resolve("HoldLock.java");
+        Files.writeString(helperSrc, """
+                import java.nio.channels.*;
+                import java.nio.file.*;
+                public class HoldLock {
+                    public static void main(String[] args) throws Exception {
+                        try (FileChannel ch = FileChannel.open(Path.of(args[0]),
+                                StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                             FileLock lock = ch.lock()) {
+                            System.out.println("LOCKED");
+                            System.out.flush();
+                            Thread.sleep(10000);
+                        }
+                    }
+                }
+                """);
+
+        Process holder = new ProcessBuilder(javaBin, helperSrc.toString(), lockFile.toString())
+                .redirectErrorStream(true)
+                .start();
+        try {
+            var reader = new java.io.BufferedReader(new java.io.InputStreamReader(holder.getInputStream()));
+            assertThat(reader.readLine()).isEqualTo("LOCKED");
+
+            assertThat(orchestrator.isBusy()).isTrue();
+            java.util.concurrent.atomic.AtomicBoolean ran = new java.util.concurrent.atomic.AtomicBoolean(false);
+            assertThat(orchestrator.tryRunExclusive(() -> ran.set(true))).isFalse();
+            assertThat(ran.get()).isFalse();
+        } finally {
+            holder.destroyForcibly();
+            holder.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
+        }
+
+        // Assim que o outro processo termina, o SO libera o FileLock e tryRunExclusive volta a funcionar
+        assertThat(orchestrator.isBusy()).isFalse();
+        java.util.concurrent.atomic.AtomicBoolean ranAfter = new java.util.concurrent.atomic.AtomicBoolean(false);
+        assertThat(orchestrator.tryRunExclusive(() -> ranAfter.set(true))).isTrue();
+        assertThat(ranAfter.get()).isTrue();
     }
 
     private void setField(Object target, String fieldName, Object value) throws Exception {

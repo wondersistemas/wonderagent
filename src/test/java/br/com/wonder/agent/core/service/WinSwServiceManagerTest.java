@@ -73,6 +73,57 @@ class WinSwServiceManagerTest {
     }
 
     @Test
+    void installWildflyService_emUpgradeQuandoWildflyJaEstaRunning_atualizaXmlELauncherSemDerrubarServico() throws Exception {
+        Path fakeWinsw = tempDir.resolve("winsw.exe");
+        Files.writeString(fakeWinsw, "new-winsw");
+        Path wfHome = tempDir.resolve("wildfly-custom");
+        Path existingWrapper = tempDir.resolve("WildFlyService.exe");
+        Files.writeString(existingWrapper, "running-wrapper");
+
+        List<List<String>> executed = new ArrayList<>();
+        WinSwServiceManager manager = new WinSwServiceManager(
+                (cmd, dir) -> {
+                    executed.add(cmd);
+                    return 0;
+                },
+                (id, dir) -> WinSwServiceManager.ServiceState.RUNNING,
+                10L
+        );
+
+        manager.installWildflyService(wfHome, "WildFly", tempDir, fakeWinsw, false);
+
+        // Não deve ter executado stop nem uninstall no WildFly em produção
+        assertThat(executed).isEmpty();
+        assertThat(tempDir.resolve("WildFlyService.xml")).exists();
+        assertThat(Files.readString(tempDir.resolve("wildfly-service-launcher.cmd")))
+                .contains(wfHome.toAbsolutePath().toString());
+    }
+
+    @Test
+    void installAgentService_quandoScmRetornaErro1072Temporario_aguardaERetentaAteSuceder() throws Exception {
+        Path fakeWinsw = tempDir.resolve("winsw.exe");
+        Files.writeString(fakeWinsw, "winsw");
+        Path fakeAgent = tempDir.resolve("wonderagent.exe");
+        Files.writeString(fakeAgent, "agent");
+
+        java.util.concurrent.atomic.AtomicInteger installCalls = new java.util.concurrent.atomic.AtomicInteger(0);
+        WinSwServiceManager manager = new WinSwServiceManager(
+                (cmd, dir) -> {
+                    if (cmd.contains("install")) {
+                        int n = installCalls.incrementAndGet();
+                        return n < 3 ? 1072 : 0; // falha 2x com 1072 e sucede na 3ª
+                    }
+                    return 0;
+                },
+                (id, dir) -> WinSwServiceManager.ServiceState.NOT_INSTALLED,
+                5L
+        );
+
+        manager.installAgentService(fakeAgent, tempDir, fakeWinsw, true);
+        assertThat(installCalls.get()).isEqualTo(3);
+    }
+
+    @Test
     void installWildflyService_geraLauncherCmdEXmlComServiceIdCustomizado() throws Exception {
         Path fakeWinsw = tempDir.resolve("winsw.exe");
         Files.writeString(fakeWinsw, "fake-winsw-binary");

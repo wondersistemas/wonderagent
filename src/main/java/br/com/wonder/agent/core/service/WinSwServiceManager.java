@@ -4,11 +4,15 @@ import jakarta.enterprise.context.ApplicationScoped;
 import lombok.extern.slf4j.Slf4j;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Gerencia serviços Windows usando WinSW (Windows Service Wrapper) em substituição ao NSSM.
@@ -28,12 +32,28 @@ public class WinSwServiceManager {
     public static final String AGENT_WRAPPER_NAME = "WonderAgentService";
     public static final String WILDFLY_WRAPPER_NAME = "WildFlyService";
 
+    private static final int MAX_INSTALL_ATTEMPTS = 12;
+
+    public enum ServiceState {
+        NOT_INSTALLED,
+        STOPPED,
+        RUNNING,
+        UNKNOWN
+    }
+
     @FunctionalInterface
     public interface CommandExecutor {
         int execute(List<String> command, Path workingDir) throws IOException, InterruptedException;
     }
 
+    @FunctionalInterface
+    public interface ServiceInspector {
+        ServiceState inspect(String serviceId, Path workingDir);
+    }
+
     private final CommandExecutor executor;
+    private final ServiceInspector inspector;
+    private final long retryDelayMs;
 
     public WinSwServiceManager() {
         this((cmd, dir) -> {
@@ -42,12 +62,62 @@ public class WinSwServiceManager {
                 pb.directory(dir.toFile());
             }
             return pb.start().waitFor();
-        });
+        }, WinSwServiceManager::defaultInspectService, 1000L);
     }
 
     // Visível para testes unitários
     WinSwServiceManager(CommandExecutor executor) {
+        this(executor, (id, dir) -> ServiceState.UNKNOWN, 0L);
+    }
+
+    // Visível para testes unitários com inspeção de estado e backoff
+    WinSwServiceManager(CommandExecutor executor, ServiceInspector inspector, long retryDelayMs) {
         this.executor = executor;
+        this.inspector = inspector != null ? inspector : (id, dir) -> ServiceState.UNKNOWN;
+        this.retryDelayMs = Math.max(0L, retryDelayMs);
+    }
+
+    static ServiceState defaultInspectService(String serviceId, Path workingDir) {
+        if (!System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win")) {
+            return ServiceState.UNKNOWN;
+        }
+        try {
+            ProcessBuilder pb = new ProcessBuilder("sc.exe", "query", serviceId)
+                    .redirectErrorStream(true);
+            if (workingDir != null && Files.isDirectory(workingDir)) {
+                pb.directory(workingDir.toFile());
+            }
+            Process p = pb.start();
+            byte[] out;
+            try (InputStream in = p.getInputStream()) {
+                out = in.readAllBytes();
+            }
+            if (!p.waitFor(10, TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                return ServiceState.UNKNOWN;
+            }
+            int rc = p.exitValue();
+            // Código 1060 = ERROR_SERVICE_DOES_NOT_EXIST
+            if (rc == 1060) {
+                return ServiceState.NOT_INSTALLED;
+            }
+            String text = new String(out, StandardCharsets.UTF_8).toUpperCase(Locale.ROOT);
+            if (text.contains("1060")) {
+                return ServiceState.NOT_INSTALLED;
+            }
+            if (text.contains("RUNNING")) {
+                return ServiceState.RUNNING;
+            }
+            if (rc == 0) {
+                return ServiceState.STOPPED;
+            }
+            return ServiceState.UNKNOWN;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return ServiceState.UNKNOWN;
+        } catch (Exception e) {
+            return ServiceState.UNKNOWN;
+        }
     }
 
     /**
@@ -75,24 +145,41 @@ public class WinSwServiceManager {
 
     /**
      * Gera wildfly-service-launcher.cmd + WildFlyService.xml, copia o WinSW e registra o serviço WildFly.
-     * O launcher lê {wildflyHome}\.env em tempo de execução para que atualizações de credenciais
-     * feitas pelo provisionamento entrem em vigor no próximo restart sem reinstalar o serviço.
+     *
+     * Em upgrades nos quais o serviço WildFly já está registrado e RUNNING, atualiza apenas o XML e o
+     * launcher .cmd em disco sem parar o WildFly do cliente (zero downtime). Caso precise reinstalar um
+     * serviço que estava em execução, religa-o automaticamente ao final.
      */
     public void installWildflyService(Path wildflyHome, String serviceName, Path workDir,
                                       Path winswSource, boolean startAfterInstall) throws ServiceException {
         String effectiveName = (serviceName != null && !serviceName.isBlank()) ? serviceName : "WildFly";
         try {
             Files.createDirectories(workDir);
+            Files.createDirectories(workDir.resolve("logs"));
+
             Path launcher = workDir.resolve("wildfly-service-launcher.cmd");
             Files.writeString(launcher, renderWildflyLauncherCmd(wildflyHome));
 
+            String xmlContent = renderWildflyXml(effectiveName, launcher, wildflyHome, workDir);
+            Path existingWrapper = workDir.resolve(WILDFLY_WRAPPER_NAME + ".exe").toAbsolutePath().normalize();
+            ServiceState currentState = inspector.inspect(effectiveName, workDir);
+
+            if (currentState == ServiceState.RUNNING && Files.isRegularFile(existingWrapper)) {
+                Path xmlFile = workDir.resolve(WILDFLY_WRAPPER_NAME + ".xml");
+                Files.writeString(xmlFile, xmlContent);
+                log.info("Serviço {} já está registrado e em execução — preservando processo ativo sem interrupção (XML e launcher atualizados)",
+                        effectiveName);
+                return;
+            }
+
+            boolean shouldStart = startAfterInstall || currentState == ServiceState.RUNNING;
             installOrUpdateService(
                     winswSource,
                     workDir,
                     WILDFLY_WRAPPER_NAME,
                     effectiveName,
-                    renderWildflyXml(effectiveName, launcher, wildflyHome, workDir),
-                    startAfterInstall
+                    xmlContent,
+                    shouldStart
             );
         } catch (ServiceException e) {
             throw e;
@@ -103,10 +190,10 @@ public class WinSwServiceManager {
 
     /**
      * Instala ou reinstala um serviço WinSW de forma idempotente:
-     *   - Se o wrapper já existir no diretório (upgrade), para e desregistra a instância anterior
-     *     antes de substituir o binário do wrapper (evitando lock de arquivo em uso no Windows).
-     *   - Se `install` falhar porque o serviço já existia no SCM sem wrapper local, remove o
-     *     registro antigo via sc.exe e tenta novamente uma vez.
+     *   - Se o wrapper já existir no diretório (upgrade), para e desregistra a instância anterior,
+     *     aguardando o SCM concluir a exclusão (evita erro 1072 - ERROR_SERVICE_MARKED_FOR_DELETE).
+     *   - Se `install` falhar transitoriamente (ex: services.msc aberto segurando handle durante delete),
+     *     faz polling com backoff até o SCM liberar o registro.
      */
     private void installOrUpdateService(Path winswSource, Path workDir, String wrapperName,
                                         String serviceId, String xmlContent, boolean startAfterInstall)
@@ -120,7 +207,9 @@ public class WinSwServiceManager {
                 log.info("Wrapper existente detectado em {} — parando/removendo registro anterior para upgrade idempotente",
                         existingWrapper);
                 runBestEffort(List.of(existingWrapper.toString(), "stop"), workDir);
+                waitUntilNotRunning(serviceId, workDir);
                 runBestEffort(List.of(existingWrapper.toString(), "uninstall"), workDir);
+                waitUntilDeleted(serviceId, workDir);
             }
 
             Path wrapperExe = prepareWrapperBinary(winswSource, workDir, wrapperName);
@@ -130,14 +219,36 @@ public class WinSwServiceManager {
 
             int rc = executor.execute(List.of(wrapperExe.toString(), "install"), workDir);
             if (rc != 0) {
-                log.info("WinSW install retornou {} para {} — tentando limpeza de registro prévio e nova tentativa",
+                log.info("WinSW install retornou {} para {} — limpando registro prévio e aguardando liberação do SCM",
                         rc, serviceId);
                 runBestEffort(List.of(wrapperExe.toString(), "stop"), workDir);
+                waitUntilNotRunning(serviceId, workDir);
                 runBestEffort(List.of(wrapperExe.toString(), "uninstall"), workDir);
                 runBestEffort(List.of("sc", "stop", serviceId), workDir);
                 runBestEffort(List.of("sc", "delete", serviceId), workDir);
-                runOrThrow(List.of(wrapperExe.toString(), "install"), workDir,
-                        "Falha ao instalar serviço " + serviceId + " via WinSW");
+                waitUntilDeleted(serviceId, workDir);
+
+                int maxRetries = retryDelayMs > 0 ? MAX_INSTALL_ATTEMPTS : 1;
+                int lastRc = rc;
+                boolean installed = false;
+                for (int attempt = 1; attempt <= maxRetries; attempt++) {
+                    if (retryDelayMs > 0) {
+                        sleepQuietly(retryDelayMs);
+                    }
+                    lastRc = executor.execute(List.of(wrapperExe.toString(), "install"), workDir);
+                    if (lastRc == 0) {
+                        installed = true;
+                        break;
+                    }
+                    log.debug("Tentativa {}/{} de instalar serviço {} retornou código {} (aguardando SCM liberar 1072)",
+                            attempt, maxRetries, serviceId, lastRc);
+                }
+                if (!installed) {
+                    throw new ServiceException(
+                            "Falha ao instalar serviço " + serviceId + " via WinSW (código " + lastRc
+                                    + ") — feche o console services.msc se estiver aberto e verifique permissões de Administrador.",
+                            null);
+                }
             }
 
             if (startAfterInstall) {
@@ -148,6 +259,37 @@ public class WinSwServiceManager {
             throw e;
         } catch (Exception e) {
             throw new ServiceException("Erro ao instalar serviço " + serviceId + ": " + e.getMessage(), e);
+        }
+    }
+
+    private void waitUntilNotRunning(String serviceId, Path workDir) {
+        if (retryDelayMs <= 0) return;
+        for (int i = 0; i < 20; i++) {
+            ServiceState st = inspector.inspect(serviceId, workDir);
+            if (st != ServiceState.RUNNING) {
+                return;
+            }
+            sleepQuietly(Math.min(500L, retryDelayMs));
+        }
+    }
+
+    private void waitUntilDeleted(String serviceId, Path workDir) {
+        if (retryDelayMs <= 0) return;
+        for (int i = 0; i < 24; i++) {
+            ServiceState st = inspector.inspect(serviceId, workDir);
+            if (st == ServiceState.NOT_INSTALLED || st == ServiceState.UNKNOWN) {
+                return;
+            }
+            sleepQuietly(Math.min(500L, retryDelayMs));
+        }
+    }
+
+    private static void sleepQuietly(long ms) {
+        if (ms <= 0) return;
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -171,12 +313,12 @@ public class WinSwServiceManager {
         try {
             Path wrapperExe = workDir.resolve(wrapperName + ".exe");
             if (Files.exists(wrapperExe)) {
-                // Ignora erro de stop caso o serviço já esteja parado
                 try {
                     executor.execute(List.of(wrapperExe.toString(), "stop"), workDir);
                 } catch (Exception e) {
                     log.debug("Aviso ao parar {} antes de remover: {}", serviceId, e.getMessage());
                 }
+                waitUntilNotRunning(serviceId, workDir);
                 runOrThrow(List.of(wrapperExe.toString(), "uninstall"), workDir,
                         "Falha ao remover serviço " + serviceId + " via WinSW");
             } else {
@@ -184,6 +326,7 @@ public class WinSwServiceManager {
                 try {
                     executor.execute(List.of("sc", "stop", serviceId), workDir);
                 } catch (Exception ignored) {}
+                waitUntilNotRunning(serviceId, workDir);
                 runOrThrow(List.of("sc", "delete", serviceId), workDir,
                         "Falha ao remover serviço " + serviceId + " via sc.exe");
             }

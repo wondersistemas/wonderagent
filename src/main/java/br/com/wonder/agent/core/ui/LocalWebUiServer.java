@@ -47,6 +47,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.regex.Pattern;
 
 /**
@@ -164,31 +165,34 @@ public class LocalWebUiServer {
             http.createContext("/api/status", this::handleStatus);
             http.createContext("/api/logs", this::handleLogs);
             http.createContext("/api/activity", this::handleActivity);
-            http.createContext("/api/actions/poll", ex -> handleAction(ex, "Verificar atualização", true,
-                    () -> orchestrator.pollNow(this::appendActivity)));
-            http.createContext("/api/actions/provision", ex -> handleAction(ex, "Provisionar WildFly", false, () -> {
-                try {
-                    boolean changed = wildflyProvisioner.ensureLatestVersion(this::appendActivity);
-                    if (!changed) appendActivity("WildFly já está na versão mais recente.");
-                } catch (WildflyProvisioner.ProvisioningException e) {
-                    appendActivity("ERRO no provisionamento: " + e.getMessage());
-                }
-            }));
-            http.createContext("/api/actions/start", ex -> handleAction(ex, "Iniciar WildFly", false, () -> {
-                appendActivity("Iniciando WildFly...");
-                boolean ok = driver.start();
-                appendActivity(ok ? "WildFly iniciado com sucesso." : "ERRO: WildFly não confirmou RUNNING no timeout.");
-            }));
-            http.createContext("/api/actions/stop", ex -> handleAction(ex, "Parar WildFly", false, () -> {
-                appendActivity("Parando WildFly...");
-                if (driver.stop()) {
-                    appendActivity("WildFly parado com sucesso.");
-                } else {
-                    appendActivity("stop() expirou — tentando forceKill...");
-                    boolean killed = driver.forceKill();
-                    appendActivity(killed ? "WildFly encerrado forçadamente." : "AVISO: WildFly pode ainda estar rodando.");
-                }
-            }));
+            http.createContext("/api/actions/poll", ex -> handleAction(ex, "Verificar atualização",
+                    () -> orchestrator == null || orchestrator.pollNow(this::appendActivity)));
+            http.createContext("/api/actions/provision", ex -> handleAction(ex, "Provisionar WildFly",
+                    () -> runUnderOrchestratorLock(() -> {
+                        try {
+                            boolean changed = wildflyProvisioner.ensureLatestVersion(this::appendActivity);
+                            if (!changed) appendActivity("WildFly já está na versão mais recente.");
+                        } catch (WildflyProvisioner.ProvisioningException e) {
+                            appendActivity("ERRO no provisionamento: " + e.getMessage());
+                        }
+                    })));
+            http.createContext("/api/actions/start", ex -> handleAction(ex, "Iniciar WildFly",
+                    () -> runUnderOrchestratorLock(() -> {
+                        appendActivity("Iniciando WildFly...");
+                        boolean ok = driver.start();
+                        appendActivity(ok ? "WildFly iniciado com sucesso." : "ERRO: WildFly não confirmou RUNNING no timeout.");
+                    })));
+            http.createContext("/api/actions/stop", ex -> handleAction(ex, "Parar WildFly",
+                    () -> runUnderOrchestratorLock(() -> {
+                        appendActivity("Parando WildFly...");
+                        if (driver.stop()) {
+                            appendActivity("WildFly parado com sucesso.");
+                        } else {
+                            appendActivity("stop() expirou — tentando forceKill...");
+                            boolean killed = driver.forceKill();
+                            appendActivity(killed ? "WildFly encerrado forçadamente." : "AVISO: WildFly pode ainda estar rodando.");
+                        }
+                    })));
 
             http.start();
             this.server = http;
@@ -430,7 +434,15 @@ public class LocalWebUiServer {
         sendJson(ex, 200, payload);
     }
 
-    private void handleAction(HttpExchange ex, String label, boolean taskManagesOrchestratorLock, Runnable task)
+    private boolean runUnderOrchestratorLock(Runnable task) {
+        if (orchestrator == null) {
+            task.run();
+            return true;
+        }
+        return orchestrator.tryRunExclusive(task);
+    }
+
+    private void handleAction(HttpExchange ex, String label, BooleanSupplier task)
             throws IOException {
         if (!requireValidHost(ex, true)) return;
         if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
@@ -455,16 +467,11 @@ public class LocalWebUiServer {
         appendActivity("▶ Iniciando: " + label);
         actionExecutor.submit(() -> {
             try {
-                if (taskManagesOrchestratorLock || orchestrator == null) {
-                    task.run();
+                boolean ran = task.getAsBoolean();
+                if (ran) {
                     appendActivity("✓ Concluído: " + label);
                 } else {
-                    boolean ran = orchestrator.tryRunExclusive(task);
-                    if (ran) {
-                        appendActivity("✓ Concluído: " + label);
-                    } else {
-                        appendActivity("⚠ Cancelado: orquestrador iniciou um ciclo automático simultâneo.");
-                    }
+                    appendActivity("⚠ Cancelado (" + label + "): orquestrador ocupado com outro ciclo.");
                 }
             } catch (Exception e) {
                 log.error("Erro na ação '{}' via painel web", label, e);

@@ -146,6 +146,8 @@ class AgentSelfUpdaterTest {
 
         String script = Files.readString(scriptPath, StandardCharsets.UTF_8);
         assertThat(script).contains("Backup criado");
+        assertThat(script).contains("Confirm-AgentHealthyBoot");
+        assertThat(script).contains(".boot-healthy");
         assertThat(script).contains("iniciando rollback");
         assertThat(script).doesNotContain("—");
         assertThat(script).contains("WonderAgentService.exe");

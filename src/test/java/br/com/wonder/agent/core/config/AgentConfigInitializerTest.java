@@ -148,4 +148,73 @@ class AgentConfigInitializerTest {
         assertThat(env).doesNotContain("old-token");
         assertThat(env).doesNotContain("DB_URL=");
     }
+
+    @Test
+    void writeConfiguration_emUpgradePreservaWildflyHomeHealthUrlEChavesCustomizadasDoYaml() throws Exception {
+        Path existingYaml = tempDir.resolve("application.yaml");
+        Files.writeString(existingYaml, """
+                agent:
+                  client-id: "cliente-antigo"
+                  home: "C:/ProgramData/WonderAgent"
+                  ui:
+                    enabled: true
+                    port: 9999
+                driver:
+                  type: "wildfly"
+                  wildfly:
+                    home: "D:/servidores/wildfly-36"
+                    management-port: 9995
+                    start-timeout-seconds: 600
+                    artifact-name: "wnfe.war"
+                    health-check-url: "http://localhost:8180/custom/health"
+                    service-mode: true
+                    service-name: "WonderWildFly"
+                quarkus:
+                  log:
+                    level: "DEBUG"
+                """);
+
+        AgentConfigInitializer init = new AgentConfigInitializer();
+        // Simula chamada do instalador Inno Setup em upgrade: wildflyHome, healthCheckUrl, serviceName e uiPort omitidos
+        var upgradeParams = new AgentConfigInitializer.InitParams(
+                tempDir,
+                "cliente-atualizado",
+                "https://deploy.wonder.com.br",
+                null,
+                "PT180S",
+                "http://192.168.0.86:8082",
+                "wnfe-deploy",
+                null,
+                "wnfe.war",
+                null,
+                null,
+                true,
+                null,
+                null,
+                null,
+                null,
+                true,
+                0,
+                true
+        );
+
+        var result = init.writeConfiguration(upgradeParams);
+
+        String merged = Files.readString(result.yamlPath());
+        assertThat(merged).contains("client-id: \"cliente-atualizado\"");
+        assertThat(merged).contains("poll-interval: \"PT180S\"");
+        // Caminhos e ajustes customizados preservados!
+        assertThat(merged).contains("home: \"D:/servidores/wildfly-36\"");
+        assertThat(merged).contains("health-check-url: \"http://localhost:8180/custom/health\"");
+        assertThat(merged).contains("service-name: \"WonderWildFly\"");
+        assertThat(merged).contains("management-port: 9995");
+        assertThat(merged).contains("start-timeout-seconds: 600");
+        assertThat(merged).contains("port: 9999");
+        assertThat(merged).contains("level: \"DEBUG\"");
+
+        assertThat(AgentConfigInitializer.resolveConfiguredWildflyHome(tempDir))
+                .isEqualTo(Path.of("D:/servidores/wildfly-36"));
+        assertThat(Files.readString(result.envPath()))
+                .contains("WILDFLY_SERVICE_NAME=WonderWildFly");
+    }
 }

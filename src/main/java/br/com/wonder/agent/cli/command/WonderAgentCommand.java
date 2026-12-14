@@ -23,6 +23,7 @@ import picocli.CommandLine.*;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Optional;
@@ -68,6 +69,12 @@ public class WonderAgentCommand implements Runnable {
     @Inject AgentOrchestrator orchestrator;
     @Inject LocalWebUiServer localWebUiServer;
 
+    @ConfigProperty(name = "agent.home", defaultValue = "wonderagent-data")
+    String agentHome;
+
+    @ConfigProperty(name = "agent.version", defaultValue = "1.0.0-SNAPSHOT")
+    String agentVersion;
+
     @Option(names = "--trace", description = "Ativa log no nível TRACE para diagnóstico detalhado",
             hidden = true) // lido em Main.run() antes do CDI — mantido aqui só para o parser aceitar o arg
     boolean trace;
@@ -80,6 +87,7 @@ public class WonderAgentCommand implements Runnable {
         }
         orchestrator.startServiceMode();
         orchestrator.startScheduler();
+        writeBootHealthyMarker();
         // Bloqueia a thread main até Ctrl+C / shutdown do serviço Windows
         CountDownLatch latch = new CountDownLatch(1);
         Runtime.getRuntime().addShutdownHook(new Thread(latch::countDown, "wonderagent-shutdown"));
@@ -87,6 +95,20 @@ public class WonderAgentCommand implements Runnable {
             latch.await();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    void writeBootHealthyMarker() {
+        try {
+            Path home = Path.of(agentHome != null && !agentHome.isBlank() ? agentHome : "wonderagent-data");
+            Files.createDirectories(home);
+            Path marker = home.resolve(AgentSelfUpdater.BOOT_HEALTHY_MARKER_NAME);
+            String content = "pid=" + ProcessHandle.current().pid() + "\n"
+                    + "version=" + (agentVersion != null ? agentVersion : "unknown") + "\n"
+                    + "startedAtEpochMs=" + System.currentTimeMillis() + "\n";
+            Files.writeString(marker, content, StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            log.warn("Não foi possível gravar marcador de boot saudável (.boot-healthy): {}", e.getMessage());
         }
     }
 
@@ -260,34 +282,28 @@ public class WonderAgentCommand implements Runnable {
         @Option(names = "--client-id", description = "Identificador único da instalação (clientId)")
         String clientId;
 
-        @Option(names = "--central-url", description = "URL do servidor central",
-                defaultValue = "https://deploy.wonder.com.br")
+        @Option(names = "--central-url", description = "URL do servidor central")
         String centralUrl;
 
         @Option(names = "--jwt-token", description = "Token JWT do agente (ou variável INIT_JWT_TOKEN)")
         String jwtToken;
 
-        @Option(names = "--poll-interval", description = "Intervalo de poll ISO-8601 (ex: PT300S)",
-                defaultValue = "PT300S")
+        @Option(names = "--poll-interval", description = "Intervalo de poll ISO-8601 (ex: PT300S)")
         String pollInterval;
 
-        @Option(names = "--repo-url", description = "URL base do Reposilite",
-                defaultValue = "http://192.168.0.86:8082")
+        @Option(names = "--repo-url", description = "URL base do Reposilite")
         String repoUrl;
 
-        @Option(names = "--repo-user", description = "Usuário do Reposilite",
-                defaultValue = "wnfe-deploy")
+        @Option(names = "--repo-user", description = "Usuário do Reposilite")
         String repoUser;
 
         @Option(names = "--repo-password", description = "Senha do Reposilite (ou variável INIT_REPO_PASSWORD)")
         String repoPassword;
 
-        @Option(names = "--artifact-name", description = "Nome do arquivo WAR no WildFly",
-                defaultValue = "wnfe.war")
+        @Option(names = "--artifact-name", description = "Nome do arquivo WAR no WildFly")
         String artifactName;
 
-        @Option(names = "--health-url", description = "URL de health-check da aplicação",
-                defaultValue = "http://localhost:8080/probusweb/seam/resource/probusrest/health")
+        @Option(names = "--health-url", description = "URL de health-check da aplicação")
         String healthCheckUrl;
 
         @Option(names = "--wildfly-home", description = "Caminho customizado do WildFly (padrão: {agent.home}/wildfly)")
@@ -297,8 +313,7 @@ public class WonderAgentCommand implements Runnable {
                 defaultValue = "true")
         boolean serviceMode;
 
-        @Option(names = "--wildfly-service-name", description = "Nome do serviço Windows do WildFly",
-                defaultValue = "WildFly")
+        @Option(names = "--wildfly-service-name", description = "Nome do serviço Windows do WildFly")
         String wildflyServiceName;
 
         @Option(names = "--db-url", description = "URL JDBC Oracle (opcional)")
@@ -314,9 +329,8 @@ public class WonderAgentCommand implements Runnable {
                 defaultValue = "true")
         boolean uiEnabled;
 
-        @Option(names = "--ui-port", description = "Porta do painel web local",
-                defaultValue = "9898")
-        int uiPort;
+        @Option(names = "--ui-port", description = "Porta do painel web local")
+        Integer uiPort;
 
         @Option(names = "--self-update", description = "Habilitar auto-update do agente",
                 defaultValue = "true")
@@ -330,26 +344,60 @@ public class WonderAgentCommand implements Runnable {
                 String resolvedRepoPass = firstNonBlank(repoPassword, System.getenv("INIT_REPO_PASSWORD"), System.getenv("WONDER_REPO_PASSWORD"));
                 String resolvedDbPass = firstNonBlank(dbPassword, System.getenv("INIT_DB_PASSWORD"), System.getenv("DB_PASSWORD"));
 
+                int resolvedUiPort = uiPort != null ? uiPort : 0;
+
                 if (!nonInteractive) {
                     BufferedReader reader = new BufferedReader(new InputStreamReader(System.in));
                     System.out.println("=== Assistente de Configuração do WonderAgent ===");
                     targetDir = prompt(reader, "Diretório de instalação", targetDir);
-                    clientId = prompt(reader, "Client ID (recebido da Wonder)", firstNonBlank(clientId, "CONFIGURE-ME"));
-                    centralUrl = prompt(reader, "URL do Servidor Central", centralUrl);
-                    resolvedJwt = prompt(reader, "Token JWT do agente", firstNonBlank(resolvedJwt, ""));
-                    pollInterval = prompt(reader, "Intervalo de poll (ISO-8601)", pollInterval);
-                    repoUrl = prompt(reader, "URL do Reposilite", repoUrl);
-                    repoUser = prompt(reader, "Usuário do Reposilite", repoUser);
-                    resolvedRepoPass = prompt(reader, "Senha do Reposilite", firstNonBlank(resolvedRepoPass, ""));
-                    artifactName = prompt(reader, "Nome do WAR", artifactName);
-                    healthCheckUrl = prompt(reader, "URL de Health Check", healthCheckUrl);
+                    Path existingYaml = Path.of(targetDir, "application.yaml");
+                    clientId = prompt(reader, "Client ID (recebido da Wonder)", firstNonBlank(
+                            clientId,
+                            AgentConfigInitializer.readYamlValue(existingYaml, "agent", "client-id").orElse(null),
+                            "CONFIGURE-ME"));
+                    centralUrl = prompt(reader, "URL do Servidor Central", firstNonBlank(
+                            centralUrl,
+                            AgentConfigInitializer.readYamlValue(existingYaml, "agent", "central-url").orElse(null),
+                            AgentConfigInitializer.DEFAULT_CENTRAL_URL));
+                    resolvedJwt = prompt(reader, "Token JWT do agente (vazio mantém atual)", firstNonBlank(resolvedJwt, ""));
+                    pollInterval = prompt(reader, "Intervalo de poll (ISO-8601)", firstNonBlank(
+                            pollInterval,
+                            AgentConfigInitializer.readYamlValue(existingYaml, "agent", "poll-interval").orElse(null),
+                            AgentConfigInitializer.DEFAULT_POLL_INTERVAL));
+                    repoUrl = prompt(reader, "URL do Reposilite", firstNonBlank(
+                            repoUrl,
+                            AgentConfigInitializer.readYamlValue(existingYaml, "download", "repository", "url").orElse(null),
+                            AgentConfigInitializer.DEFAULT_REPO_URL));
+                    repoUser = prompt(reader, "Usuário do Reposilite", firstNonBlank(
+                            repoUser,
+                            AgentConfigInitializer.readYamlValue(existingYaml, "download", "repository", "username").orElse(null),
+                            AgentConfigInitializer.DEFAULT_REPO_USER));
+                    resolvedRepoPass = prompt(reader, "Senha do Reposilite (vazio mantém atual)", firstNonBlank(resolvedRepoPass, ""));
+                    artifactName = prompt(reader, "Nome do WAR", firstNonBlank(
+                            artifactName,
+                            AgentConfigInitializer.readYamlValue(existingYaml, "driver", "wildfly", "artifact-name").orElse(null),
+                            AgentConfigInitializer.DEFAULT_ARTIFACT_NAME));
+                    healthCheckUrl = prompt(reader, "URL de Health Check", firstNonBlank(
+                            healthCheckUrl,
+                            AgentConfigInitializer.readYamlValue(existingYaml, "driver", "wildfly", "health-check-url").orElse(null),
+                            AgentConfigInitializer.DEFAULT_HEALTH_URL));
+                    wildflyHome = prompt(reader, "WildFly Home", firstNonBlank(
+                            wildflyHome,
+                            AgentConfigInitializer.readYamlValue(existingYaml, "driver", "wildfly", "home").orElse(null),
+                            AgentConfigInitializer.DEFAULT_WILDFLY_HOME));
                     serviceMode = Boolean.parseBoolean(prompt(reader, "Gerenciar WildFly como serviço Windows? (true/false)", String.valueOf(serviceMode)));
                     dbUrl = prompt(reader, "JDBC URL do Oracle (vazio para ignorar)", firstNonBlank(dbUrl, ""));
                     if (dbUrl != null && !dbUrl.isBlank()) {
                         dbUser = prompt(reader, "Usuário Oracle", firstNonBlank(dbUser, ""));
-                        resolvedDbPass = prompt(reader, "Senha Oracle", firstNonBlank(resolvedDbPass, ""));
+                        resolvedDbPass = prompt(reader, "Senha Oracle (vazio mantém atual)", firstNonBlank(resolvedDbPass, ""));
                     }
-                    uiEnabled = Boolean.parseBoolean(prompt(reader, "Habilitar painel web local em 127.0.0.1:" + uiPort + "? (true/false)", String.valueOf(uiEnabled)));
+                    int promptPort = resolvedUiPort > 0
+                            ? resolvedUiPort
+                            : AgentConfigInitializer.readYamlValue(existingYaml, "agent", "ui", "port")
+                                    .map(s -> { try { return Integer.parseInt(s); } catch (NumberFormatException e) { return 9898; } })
+                                    .orElse(AgentConfigInitializer.DEFAULT_UI_PORT);
+                    uiEnabled = Boolean.parseBoolean(prompt(reader, "Habilitar painel web local em 127.0.0.1:" + promptPort + "? (true/false)", String.valueOf(uiEnabled)));
+                    resolvedUiPort = promptPort;
                 }
 
                 var params = new AgentConfigInitializer.InitParams(
@@ -370,7 +418,7 @@ public class WonderAgentCommand implements Runnable {
                         dbUser,
                         resolvedDbPass,
                         uiEnabled,
-                        uiPort,
+                        resolvedUiPort,
                         selfUpdateEnabled
                 );
 
@@ -424,12 +472,11 @@ public class WonderAgentCommand implements Runnable {
         @Option(names = "--with-wildfly", description = "Também registra o WildFly como serviço Windows via WinSW")
         boolean withWildfly;
 
-        @Option(names = "--wildfly-home", description = "Diretório raiz do WildFly (padrão: {work-dir}\\wildfly)")
+        @Option(names = "--wildfly-home", description = "Diretório raiz do WildFly (padrão: driver.wildfly.home do application.yaml ou {work-dir}\\wildfly)")
         String wildflyHome;
 
-        @Option(names = "--wildfly-service-name", description = "Nome do serviço Windows do WildFly",
-                defaultValue = "WildFly")
-        String wildflyServiceName = "WildFly";
+        @Option(names = "--wildfly-service-name", description = "Nome do serviço Windows do WildFly")
+        String wildflyServiceName;
 
         @Option(names = "--start", description = "Inicia o(s) serviço(s) imediatamente após a instalação")
         boolean startAfterInstall;
@@ -456,9 +503,13 @@ public class WonderAgentCommand implements Runnable {
                 if (withWildfly) {
                     Path wfHome = (wildflyHome != null && !wildflyHome.isBlank())
                             ? Path.of(wildflyHome)
-                            : dir.resolve("wildfly");
-                    serviceManager.installWildflyService(wfHome, wildflyServiceName, dir, winsw.get(), false);
-                    System.out.println("Serviço " + wildflyServiceName + " instalado com sucesso via WinSW.");
+                            : AgentConfigInitializer.resolveConfiguredWildflyHome(dir);
+                    String effectiveWfSvc = (wildflyServiceName != null && !wildflyServiceName.isBlank())
+                            ? wildflyServiceName
+                            : AgentConfigInitializer.readYamlValue(dir.resolve("application.yaml"), "driver", "wildfly", "service-name")
+                                    .orElse(AgentConfigInitializer.DEFAULT_SERVICE_NAME);
+                    serviceManager.installWildflyService(wfHome, effectiveWfSvc, dir, winsw.get(), false);
+                    System.out.println("Serviço " + effectiveWfSvc + " instalado/atualizado com sucesso via WinSW.");
                 }
 
                 if (!startAfterInstall) {
@@ -488,9 +539,8 @@ public class WonderAgentCommand implements Runnable {
         @Option(names = "--with-wildfly", description = "Também remove o serviço Windows do WildFly")
         boolean withWildfly;
 
-        @Option(names = "--wildfly-service-name", description = "Nome do serviço Windows do WildFly",
-                defaultValue = "WildFly")
-        String wildflyServiceName = "WildFly";
+        @Option(names = "--wildfly-service-name", description = "Nome do serviço Windows do WildFly")
+        String wildflyServiceName;
 
         @Override
         public Integer call() {
@@ -501,8 +551,12 @@ public class WonderAgentCommand implements Runnable {
                 System.out.println("Serviço WonderAgent removido com sucesso.");
 
                 if (withWildfly) {
-                    serviceManager.uninstallWildflyService(dir, wildflyServiceName);
-                    System.out.println("Serviço " + wildflyServiceName + " removido com sucesso.");
+                    String effectiveWfSvc = (wildflyServiceName != null && !wildflyServiceName.isBlank())
+                            ? wildflyServiceName
+                            : AgentConfigInitializer.readYamlValue(dir.resolve("application.yaml"), "driver", "wildfly", "service-name")
+                                    .orElse(AgentConfigInitializer.DEFAULT_SERVICE_NAME);
+                    serviceManager.uninstallWildflyService(dir, effectiveWfSvc);
+                    System.out.println("Serviço " + effectiveWfSvc + " removido com sucesso.");
                 }
                 return ExitCode.OK;
             } catch (Exception e) {

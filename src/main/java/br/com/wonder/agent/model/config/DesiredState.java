@@ -13,7 +13,7 @@ public record DesiredState(
     DeployConfig deployConfig,
     String agentVersion,    // null = não gerenciar auto-update do agente
     String agentUrl,        // URL do novo executável wonderagent.exe
-    String agentSha256      // opcional: SHA-256 esperado do novo executável
+    String agentSha256      // SHA-256 (64 hex) do novo executável — obrigatório no fluxo automático
 ) {
     /** Construtor de compatibilidade para chamadas sem campos de auto-update do agente. */
     public DesiredState(

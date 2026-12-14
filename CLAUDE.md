@@ -66,6 +66,7 @@ cli/command/  ← Entry point Picocli (WonderAgentCommand, Main)
 - Auto-update do agente (`AgentSelfUpdater`) com validação SHA-256 e rollback automático via PowerShell (`DesiredState.agentVersion`/`agentUrl`/`agentSha256` e comando `self-update`)
 - Detecção de PID no Windows via PowerShell CIM (`Get-CimInstance Win32_Process`), com fallback `wmic` para Windows legado
 - Comando `config show` implementado via `ConfigProvider`
+- `Main.main()` detecta `./application.yaml` no diretório de trabalho atual e define `quarkus.config.locations=application.yaml` antes do boot do Quarkus (permitindo que o serviço WinSW carregue `C:\ProgramData\WonderAgent\application.yaml` diretamente via `<workingdirectory>`)
 - `reflect-config.json`, `resource-config.json`, `proxy-config.json` e `native-image.properties` em `src/main/resources/META-INF/native-image/br.com.wonder/wonderagent/`
 - Índice Jandex gerado via `jandex-maven-plugin` 3.1.7
 - `@TopCommand` + `@Dependent` + `@Unremovable` em todos os subcomandos Picocli (`@Dependent` evita client proxy do CDI que faz o Picocli gravar `@Option`/`@Parameters` no proxy em vez da instância real; `@Unremovable` evita remoção em build-time)

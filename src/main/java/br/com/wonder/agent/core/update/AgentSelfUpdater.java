@@ -46,6 +46,7 @@ import java.util.regex.Pattern;
 @ApplicationScoped
 public class AgentSelfUpdater {
 
+    public static final String BOOT_HEALTHY_MARKER_NAME = ".boot-healthy";
     static final String STATE_FILE_NAME = ".self-update-state.properties";
     static final int MAX_ATTEMPTS_PER_TARGET = 3;
     private static final int MAX_REDIRECTS = 5;
@@ -666,7 +667,8 @@ public class AgentSelfUpdater {
     }
 
     /**
-     * Gera o script PowerShell de atualização com backup, retries de substituição e rollback automático.
+     * Gera o script PowerShell de atualização com backup, retries de substituição,
+     * verificação de boot estável (.boot-healthy + estabilidade do PID) e rollback automático.
      */
     public static String renderUpdateScript(Path targetExe, Path stagedExe, Path workDir,
                                             Path logFile, String serviceName, long currentPid) {
@@ -676,6 +678,11 @@ public class AgentSelfUpdater {
         String wrapperExe = psEscape(workDir.resolve(WinSwServiceManager.AGENT_WRAPPER_NAME + ".exe")
                 .toAbsolutePath().toString());
         String logPath = psEscape(logFile.toAbsolutePath().toString());
+        Path homeFromLog = (logFile.toAbsolutePath().getParent() != null
+                && logFile.toAbsolutePath().getParent().getParent() != null)
+                ? logFile.toAbsolutePath().getParent().getParent()
+                : workDir.toAbsolutePath();
+        String bootMarker = psEscape(homeFromLog.resolve(BOOT_HEALTHY_MARKER_NAME).toString());
         String svc = psEscape(serviceName);
 
         return """
@@ -685,6 +692,7 @@ public class AgentSelfUpdater {
                 $BackupExe  = '%s'
                 $WrapperExe = '%s'
                 $LogFile    = '%s'
+                $BootMarker = '%s'
                 $Service    = '%s'
                 $ParentPid  = %d
 
@@ -729,10 +737,47 @@ public class AgentSelfUpdater {
                     return $false
                 }
 
+                function Confirm-AgentHealthyBoot {
+                    $bootPid = 0
+                    for ($i = 0; $i -lt 45; $i++) {
+                        $s = Get-Service -Name $Service -ErrorAction SilentlyContinue
+                        if ($s -and $s.Status -eq 'Running' -and (Test-Path $BootMarker)) {
+                            $lines = Get-Content -Path $BootMarker -ErrorAction SilentlyContinue
+                            foreach ($line in $lines) {
+                                if ($line -match '^pid=(\\d+)$') {
+                                    $cand = [int]$matches[1]
+                                    if ($cand -gt 0 -and $cand -ne $ParentPid -and (Get-Process -Id $cand -ErrorAction SilentlyContinue)) {
+                                        $bootPid = $cand
+                                        break
+                                    }
+                                }
+                            }
+                            if ($bootPid -gt 0) { break }
+                        }
+                        Start-Sleep -Seconds 1
+                    }
+                    if ($bootPid -le 0) {
+                        Write-Log "Marcador de boot saudavel ($BootMarker) nao confirmado em 45s"
+                        return $false
+                    }
+                    Write-Log "Boot inicial confirmado (PID=$bootPid) - aguardando janela de estabilidade de 12s"
+                    Start-Sleep -Seconds 12
+                    $sAfter = Get-Service -Name $Service -ErrorAction SilentlyContinue
+                    $pAfter = Get-Process -Id $bootPid -ErrorAction SilentlyContinue
+                    if (-not $sAfter -or $sAfter.Status -ne 'Running' -or -not $pAfter) {
+                        Write-Log "Processo do novo agente (PID=$bootPid) morreu ou reiniciou durante a janela de estabilidade"
+                        return $false
+                    }
+                    return $true
+                }
+
                 Write-Log "=== Iniciando auto-update do WonderAgent ==="
                 Start-Sleep -Seconds 2
                 try {
                     Stop-AgentService
+                    if (Test-Path $BootMarker) {
+                        Remove-Item -Path $BootMarker -Force -ErrorAction SilentlyContinue
+                    }
                     if (Test-Path $TargetExe) {
                         Copy-Item -Path $TargetExe -Destination $BackupExe -Force
                         Write-Log "Backup criado em $BackupExe"
@@ -755,12 +800,27 @@ public class AgentSelfUpdater {
                     if (-not $started) {
                         throw "Servico $Service nao atingiu estado Running apos atualizacao"
                     }
+                    $healthy = Confirm-AgentHealthyBoot
+                    if (-not $healthy) {
+                        throw "Novo binario nao manteve boot estavel apos iniciar servico $Service"
+                    }
                     Write-Log "Auto-update concluido com sucesso!"
                 } catch {
                     Write-Log "ERRO no auto-update: $($_.Exception.Message) - iniciando rollback"
                     if (Test-Path $BackupExe) {
                         try {
-                            Copy-Item -Path $BackupExe -Destination $TargetExe -Force
+                            try { Stop-AgentService } catch {}
+                            $restored = $false
+                            for ($r = 1; $r -le 10; $r++) {
+                                try {
+                                    Copy-Item -Path $BackupExe -Destination $TargetExe -Force
+                                    $restored = $true
+                                    break
+                                } catch {
+                                    Start-Sleep -Seconds 1
+                                }
+                            }
+                            if (-not $restored) { throw "Falha ao restaurar $BackupExe apos 10 tentativas" }
                             Write-Log "Backup restaurado para $TargetExe"
                             Start-AgentService | Out-Null
                             Write-Log "Rollback finalizado"
@@ -769,7 +829,7 @@ public class AgentSelfUpdater {
                         }
                     }
                 }
-                """.formatted(target, staged, backup, wrapperExe, logPath, svc, currentPid);
+                """.formatted(target, staged, backup, wrapperExe, logPath, bootMarker, svc, currentPid);
     }
 
     private boolean isWindows() {

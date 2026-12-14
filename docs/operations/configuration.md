@@ -2,19 +2,27 @@
 
 Localização padrão: `C:\ProgramData\WonderAgent\application.yaml`
 
+> **Carregamento automático:** `Main.main()` verifica se existe `./application.yaml` no diretório de trabalho atual antes do boot do Quarkus (quando `quarkus.config.locations` / `QUARKUS_CONFIG_LOCATIONS` não estão definidos) e o carrega automaticamente. Como o descritor do serviço WinSW define `<workingdirectory>C:\ProgramData\WonderAgent</workingdirectory>`, tanto o `application.yaml` quanto o `.env` desse diretório são lidos sem flags extras.
+
 ---
 
 ## Estrutura de diretórios
 
-Tudo deriva de `agent.home`. A estrutura padrão após instalação:
+Tudo deriva de `agent.home`. A estrutura padrão após instalação (com ACL restrita a `SYSTEM` e `Administradores`):
 
 ```
 C:\ProgramData\WonderAgent\          ← agent.home
   wonderagent.exe
+  WonderAgentService.exe / .xml      ← wrapper WinSW do agente
+  WildFlyService.exe / .xml          ← wrapper WinSW do WildFly (quando service-mode=true)
+  wildfly-service-launcher.cmd       ← carrega {wildfly.home}\.env antes do standalone.bat
   application.yaml
-  .env                               ← variáveis de ambiente do agente (senhas, versão fixada)
+  .env                               ← segredos e ambiente do agente (ACL: SYSTEM + Administradores)
+  .ui-token                          ← token de autenticação do painel web local (ACL: SYSTEM + Administradores)
+  .boot-healthy                      ← marcador gravado após boot completo (validação do self-update)
   logs\
     agent.log                        ← quarkus.log.file.path
+    self-update.log                  ← log de auto-atualização do agente
   downloads\                         ← download.temp-dir
     wnfe-war-2.x.war                 ← cache para delta zsync
     wildfly-provisioning-x-dist.zip  ← cache para delta zsync do WildFly
@@ -30,7 +38,8 @@ C:\ProgramData\WonderAgent\          ← agent.home
 ```
 
 Para instalar o WildFly em outro lugar, basta sobrescrever `driver.wildfly.home`
-no `application.yaml` — os demais caminhos que derivam dele se ajustam automaticamente.
+no `application.yaml` — os demais caminhos que derivam dele se ajustam automaticamente,
+e atualizações via `wonderagent init` / instalador preservam esse valor e quaisquer chaves customizadas.
 
 ---
 
@@ -40,8 +49,21 @@ Variáveis lidas pelo agente na inicialização. Localização:
 `C:\ProgramData\WonderAgent\.env`
 
 ```env
-# Senha do usuário read-only do Reposilite (obrigatório)
+# Token JWT de autenticação no servidor central (obrigatório)
+AGENT_JWT_TOKEN=eyJhbGciOiJIUzI1NiJ9...
+
+# Credenciais do Reposilite
+WONDER_REPO_USERNAME=wnfe-deploy
 WONDER_REPO_PASSWORD=senha-aqui
+
+# Modo serviço Windows para o WildFly
+WILDFLY_SERVICE_MODE=true
+WILDFLY_SERVICE_NAME=WildFly
+
+# Painel web local (127.0.0.1) e auto-update do agente (opcionais)
+# AGENT_UI_ENABLED=true
+# AGENT_UI_PORT=9898
+# AGENT_SELF_UPDATE_ENABLED=true
 
 # Conexão Oracle para leitura de gerenciador.id_versaodb (opcional).
 # Se ausente, dbVersion é enviado como null ao servidor central.
@@ -60,12 +82,15 @@ WONDER_REPO_PASSWORD=senha-aqui
 
 | Propriedade | Obrigatório | Padrão | Descrição |
 |---|---|---|---|
-| `agent.home` | Não | `C:/ProgramData/WonderAgent` | Raiz de logs, downloads e WildFly |
+| `agent.home` | Não | `${user.dir}/wonderagent-data` (`C:/ProgramData/WonderAgent` no `init`) | Raiz de logs, downloads e WildFly padrão |
 | `agent.client-id` | Sim | — | Identificador único desta instalação |
-| `agent.central-url` | Sim | — | URL base do servidor central Wonder |
-| `agent.jwt-token` | Sim | — | Token JWT desta instalação |
-| `agent.poll-interval` | Não | `PT300S` | Intervalo entre ciclos (ISO 8601: PT30S, PT5M) |
-| `agent.version` | Não | (do build) | Versão do agente (não alterar manualmente) |
+| `agent.central-url` | Sim | `https://deploy.wonder.com.br` | URL base do servidor central Wonder (`CENTRAL_URL`) |
+| `agent.jwt-token` | Sim | `` | Token JWT desta instalação (`AGENT_JWT_TOKEN` no `.env`) |
+| `agent.poll-interval` | Não | `PT300S` | Intervalo entre ciclos (ISO 8601: `PT30S`, `PT5M`) |
+| `agent.version` | Não | `@agent.build.version@` | Versão empacotada no build Maven (não alterar manualmente) |
+| `agent.ui.enabled` | Não | `true` | Habilita o painel web local em `127.0.0.1` (`AGENT_UI_ENABLED`) |
+| `agent.ui.port` | Não | `9898` | Porta loopback do painel web local (`AGENT_UI_PORT`) |
+| `agent.self-update.enabled` | Não | `true` | Habilita auto-atualização automática do `wonderagent.exe` (`AGENT_SELF_UPDATE_ENABLED`) |
 
 ---
 
@@ -73,13 +98,17 @@ WONDER_REPO_PASSWORD=senha-aqui
 
 | Propriedade | Obrigatório | Padrão | Descrição |
 |---|---|---|---|
-| `driver.wildfly.home` | Não | `{agent.home}/wildfly` | Diretório raiz do WildFly |
+| `driver.wildfly.home` | Não | `${agent.home}/wildfly` | Diretório raiz do WildFly |
 | `driver.wildfly.management-port` | Não | `9990` | Porta da management API |
-| `driver.wildfly.deploy-path` | Não | `{driver.wildfly.home}/standalone/deployments` | Diretório de deployments |
-| `driver.wildfly.artifact-name` | Sim | — | Nome do arquivo WAR (ex: `wnfe.war`) |
-| `driver.wildfly.start-timeout-seconds` | Não | `300` | Timeout para confirmar RUNNING após start |
-| `driver.wildfly.stop-timeout-seconds` | Não | `60` | Timeout para confirmar STOPPED após stop |
+| `driver.wildfly.deploy-path` | Não | `${driver.wildfly.home}/standalone/deployments` | Diretório de deployments |
+| `driver.wildfly.artifact-name` | Sim | `wnfe.war` | Nome do arquivo WAR |
+| `driver.wildfly.start-timeout-seconds` | Não | `300` | Timeout para confirmar `RUNNING` após start |
+| `driver.wildfly.stop-timeout-seconds` | Não | `60` | Timeout para confirmar `STOPPED` após stop |
 | `driver.wildfly.health-check-url` | Sim | — | URL para health check HTTP |
+| `driver.wildfly.health-check-timeout-seconds` | Não | `10` | Timeout por tentativa de health check HTTP |
+| `driver.wildfly.health-check-retries` | Não | `6` | Tentativas de health check pós-deploy (pausa de 10s entre elas) |
+| `driver.wildfly.service-mode` | Não | `false` (`true` no `init`) | `true`: inicia/para via serviço do SO (`WILDFLY_SERVICE_MODE`); `false`: usa `standalone.bat`/`.sh` |
+| `driver.wildfly.service-name` | Não | `WildFly` | Nome do serviço Windows/systemd do WildFly (`WILDFLY_SERVICE_NAME`) |
 
 ---
 
@@ -89,7 +118,7 @@ WONDER_REPO_PASSWORD=senha-aqui
 |---|---|---|
 | `quarkus.log.level` | `INFO` | Nível de log global |
 | `quarkus.log.file.enable` | `true` | Habilita log em arquivo |
-| `quarkus.log.file.path` | `{agent.home}/logs/agent.log` | Caminho do arquivo de log |
+| `quarkus.log.file.path` | `${agent.home}/logs/agent.log` | Caminho do arquivo de log |
 | `quarkus.log.file.rotation.max-file-size` | `50M` | Tamanho máximo por arquivo |
 | `quarkus.log.file.rotation.max-backup-index` | `5` | Número de backups |
 
@@ -99,13 +128,13 @@ WONDER_REPO_PASSWORD=senha-aqui
 
 | Propriedade | Padrão | Descrição |
 |---|---|---|
-| `download.temp-dir` | `{agent.home}/downloads` | Diretório para arquivos baixados (WAR e ZIP do WildFly) |
+| `download.temp-dir` | `${agent.home}/downloads` | Diretório para arquivos baixados (WAR, ZIP do WildFly e staging do auto-update) |
 | `download.max-retries` | `3` | Tentativas em caso de falha |
 | `download.connect-timeout-seconds` | `30` | Timeout de conexão |
 | `download.read-timeout-seconds` | `120` | Timeout de leitura |
 | `download.repository.url` | `http://192.168.0.86:8082` | URL base do Reposilite |
-| `download.repository.username` | `reader` | Usuário read-only |
-| `download.repository.password` | `${WONDER_REPO_PASSWORD}` | Senha (lida do `.env`) |
+| `download.repository.username` | `wnfe-deploy` | Usuário read-only (`WONDER_REPO_USERNAME`) |
+| `download.repository.password` | `${WONDER_REPO_PASSWORD:}` | Senha (lida do `.env`) |
 
 ---
 
@@ -152,8 +181,9 @@ Se `db.url` estiver vazio, a leitura é silenciosamente ignorada e `dbVersion` �
 
 A cada provisionamento (`provisionar`, `apply-server` ou provisionamento automático
 no poll loop) essas credenciais são gravadas no `.env` do WildFly
-(`{driver.wildfly.home}\.env`), que o driver exporta como variáveis de ambiente antes
-de iniciar o servidor — é assim que o `standalone.xml` provisionado resolve o datasource:
+(`{driver.wildfly.home}\.env`), que o driver (ou `wildfly-service-launcher.cmd` em modo serviço)
+carrega como variáveis de ambiente antes de iniciar o servidor — é assim que o `standalone.xml`
+provisionado resolve o datasource:
 
 | `.env` do agente | `.env` do WildFly |
 |---|---|
@@ -169,18 +199,20 @@ o que já estiver no `.env` do WildFly, e as demais linhas do arquivo são prese
 
 ## Exemplo mínimo (instalação padrão)
 
-WildFly em `C:\ProgramData\WonderAgent\wildfly` — só o essencial:
+WildFly em `C:\ProgramData\WonderAgent\wildfly` — segredos ficam no `.env`:
 
 ```yaml
 agent:
   client-id: "cliente-abc-prod-01"
   central-url: "https://deploy.wonder.com.br"
-  jwt-token: "eyJhbGciOiJIUzI1NiJ9..."
+  home: "C:/ProgramData/WonderAgent"
 
 driver:
   wildfly:
     artifact-name: "wnfe.war"
-    health-check-url: "http://localhost:8080/probusweb/health"
+    health-check-url: "http://localhost:8080/probusweb/seam/resource/probusrest/health"
+    service-mode: true
+    service-name: "WildFly"
 ```
 
 ## Exemplo com WildFly em caminho customizado
@@ -189,11 +221,13 @@ driver:
 agent:
   client-id: "cliente-abc-prod-01"
   central-url: "https://deploy.wonder.com.br"
-  jwt-token: "eyJhbGciOiJIUzI1NiJ9..."
+  home: "C:/ProgramData/WonderAgent"
 
 driver:
   wildfly:
     home: "D:/servidores/wildfly-36"
     artifact-name: "wnfe.war"
-    health-check-url: "http://localhost:8080/probusweb/health"
+    health-check-url: "http://localhost:8080/probusweb/seam/resource/probusrest/health"
+    service-mode: true
+    service-name: "WonderWildFly"
 ```

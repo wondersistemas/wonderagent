@@ -20,6 +20,13 @@ import jakarta.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
+import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
@@ -39,6 +46,8 @@ import java.util.function.Consumer;
 @ApplicationScoped
 public class AgentOrchestrator {
 
+    public static final String ORCHESTRATOR_LOCK_FILE = ".orchestrator.lock";
+
     @Inject CentralClient centralClient;
     @Inject DeployPipeline deployPipeline;
     @Inject RuntimeDriver driver;
@@ -56,6 +65,9 @@ public class AgentOrchestrator {
 
     @ConfigProperty(name = "agent.poll-interval", defaultValue = "PT300S")
     String pollInterval;
+
+    @ConfigProperty(name = "agent.home", defaultValue = "wonderagent-data")
+    String agentHome;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
 
@@ -101,15 +113,22 @@ public class AgentOrchestrator {
         log.info("Modo serviço ativo — poll a cada {}s", intervalSeconds);
     }
 
-    /** Indica se há um ciclo de poll, deploy ou ação exclusiva em execução no momento. */
+    /**
+     * Indica se há um ciclo de poll, deploy ou ação exclusiva em execução neste processo
+     * ou em outro processo do WonderAgent compartilhando o mesmo {@code agent.home}.
+     */
     public boolean isBusy() {
-        return running.get();
+        if (running.get()) {
+            return true;
+        }
+        return isCrossProcessLockHeldByOther();
     }
 
     /**
-     * Executa uma ação exclusiva (ex: start/stop/provisionamento acionado pelo painel local)
-     * compartilhando o mesmo lock {@code running} do scheduler, impedindo que um ciclo automático
-     * e uma ação manual operem simultaneamente sobre o WildFly.
+     * Executa uma ação exclusiva compartilhando tanto o lock em memória ({@code running})
+     * quanto o lock de sistema operacional em {@code {agent.home}/.orchestrator.lock}
+     * ({@link FileChannel#tryLock()}), impedindo que dois processos (ex: serviço Windows
+     * e {@code wonderagent ui --port X}) disputem o WildFly ao mesmo tempo.
      *
      * @return {@code true} se o lock foi adquirido e a ação executou; {@code false} se ocupado ou em shutdown.
      */
@@ -120,33 +139,90 @@ public class AgentOrchestrator {
         if (!running.compareAndSet(false, true)) {
             return false;
         }
+        FileChannel lockChannel = null;
+        FileLock fileLock = null;
         try {
+            if (agentHome != null && !agentHome.isBlank()) {
+                Path lockPath = Path.of(agentHome, ORCHESTRATOR_LOCK_FILE).toAbsolutePath().normalize();
+                if (lockPath.getParent() != null) {
+                    Files.createDirectories(lockPath.getParent());
+                }
+                lockChannel = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                try {
+                    fileLock = lockChannel.tryLock();
+                } catch (OverlappingFileLockException e) {
+                    fileLock = null;
+                } catch (IOException e) {
+                    log.debug("Não foi possível adquirir lock de arquivo {}: {}", lockPath, e.getMessage());
+                    fileLock = null;
+                }
+                if (fileLock == null) {
+                    log.info("Operação exclusiva bloqueada: outro processo do WonderAgent detém {}", lockPath);
+                    return false;
+                }
+            }
             action.run();
             return true;
+        } catch (IOException e) {
+            log.warn("Falha ao preparar lock entre processos em {}: {}", agentHome, e.getMessage());
+            return false;
         } finally {
+            if (fileLock != null) {
+                try { fileLock.release(); } catch (IOException ignored) {}
+            }
+            if (lockChannel != null) {
+                try { lockChannel.close(); } catch (IOException ignored) {}
+            }
             running.set(false);
         }
     }
 
-    /** Executa um ciclo imediato bloqueando enquanto roda. */
-    public void pollNow() {
-        pollNow(msg -> {});
+    private boolean isCrossProcessLockHeldByOther() {
+        if (agentHome == null || agentHome.isBlank()) {
+            return false;
+        }
+        Path lockPath = Path.of(agentHome, ORCHESTRATOR_LOCK_FILE).toAbsolutePath().normalize();
+        if (!Files.isRegularFile(lockPath)) {
+            return false;
+        }
+        try (FileChannel ch = FileChannel.open(lockPath, StandardOpenOption.WRITE)) {
+            try (FileLock probe = ch.tryLock()) {
+                return probe == null;
+            } catch (OverlappingFileLockException e) {
+                return true;
+            }
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Executa um ciclo imediato bloqueando enquanto roda.
+     *
+     * @return {@code true} se o ciclo executou; {@code false} se já havia outro ciclo em andamento.
+     */
+    public boolean pollNow() {
+        return pollNow(msg -> {});
     }
 
     /**
      * Executa um ciclo imediato. {@code progress} recebe mensagens de andamento
      * para exibição no console (ex: CLI check) ou no painel web local.
+     *
+     * @return {@code true} se o ciclo executou; {@code false} se ignorado por concorrência ou shutdown.
      */
-    public void pollNow(Consumer<String> progress) {
+    public boolean pollNow(Consumer<String> progress) {
         if (shuttingDown.get()) {
             log.debug("Shutdown em curso — pollNow ignorado");
             progress.accept("Encerramento em curso — ciclo cancelado.");
-            return;
+            return false;
         }
-        if (!tryRunExclusive(() -> doPoll(progress))) {
+        boolean ran = tryRunExclusive(() -> doPoll(progress));
+        if (!ran) {
             log.info("Ciclo de poll já em execução — solicitação manual ignorada (clientId={})", clientId);
             progress.accept("Já existe um ciclo de verificação/deploy em andamento.");
         }
+        return ran;
     }
 
     void poll() {
@@ -158,15 +234,12 @@ public class AgentOrchestrator {
             log.debug("Shutdown em curso — ciclo de poll cancelado");
             return;
         }
-        if (!running.compareAndSet(false, true)) {
-            log.debug("Ciclo anterior ainda em execução, pulando — clientId={}", clientId);
-            return;
-        }
-        log.debug("Iniciando ciclo de poll — clientId={}", clientId);
-        try {
+        boolean ran = tryRunExclusive(() -> {
+            log.debug("Iniciando ciclo de poll — clientId={}", clientId);
             doPoll(msg -> {});
-        } finally {
-            running.set(false);
+        });
+        if (!ran) {
+            log.debug("Ciclo anterior (ou outro processo) ainda em execução, pulando — clientId={}", clientId);
         }
     }
 

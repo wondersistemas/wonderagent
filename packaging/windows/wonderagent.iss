@@ -88,9 +88,21 @@ begin
   Result := OptionsPage.Values[2];
 end;
 
+function IsEffectiveWildflyService: Boolean;
+begin
+  Result := OptionsPage.Values[0] and OptionsPage.Values[1];
+end;
+
 function ShouldUninstallWildflyService: Boolean;
 begin
-  Result := OptionsPage.Values[1];
+  Result := IsEffectiveWildflyService;
+end;
+
+procedure OnOptionsClickCheck(Sender: TObject);
+begin
+  OptionsPage.CheckListBox.ItemEnabled[1] := OptionsPage.Values[0];
+  if not OptionsPage.Values[0] then
+    OptionsPage.Values[1] := False;
 end;
 
 { Le um valor simples "chave: valor" de application.yaml existente para upgrades sobre instalacao manual CLI }
@@ -149,13 +161,15 @@ begin
   RepoPage := CreateInputQueryPage(CentralPage.ID,
     'Repositorio de Artefatos e Aplicacao',
     'Configuracao do Reposilite e nome do artefato WAR.',
-    'Em atualizacoes, deixe a senha em branco para preservar a senha atual do .env.');
+    'Em atualizacoes, deixe a senha em branco para preservar a senha atual do .env (caminhos e chaves customizados do application.yaml tambem sao preservados).');
   RepoPage.Add('URL do Reposilite:', False);
   RepoPage.Add('Usuario do Reposilite:', False);
   RepoPage.Add('Senha do Reposilite:', True);
   RepoPage.Add('Nome do WAR:', False);
-  RepoPage.Values[0] := GetPreviousData('RepoUrl', 'http://192.168.0.86:8082');
-  RepoPage.Values[1] := GetPreviousData('RepoUser', 'wnfe-deploy');
+  RepoPage.Values[0] := GetPreviousData('RepoUrl',
+    ReadExistingYamlValue(DefaultYaml, 'url', 'http://192.168.0.86:8082'));
+  RepoPage.Values[1] := GetPreviousData('RepoUser',
+    ReadExistingYamlValue(DefaultYaml, 'username', 'wnfe-deploy'));
   RepoPage.Values[2] := '';
   RepoPage.Values[3] := GetPreviousData('ArtifactName',
     ReadExistingYamlValue(DefaultYaml, 'artifact-name', 'wnfe.war'));
@@ -176,16 +190,19 @@ begin
   OptionsPage := CreateInputOptionPage(DbPage.ID,
     'Servicos Windows e Recursos',
     'Selecione como o WonderAgent deve operar neste servidor.',
-    'Os servicos sao registrados via WinSW (sem dependencia de NSSM).',
+    'Os servicos sao registrados via WinSW (sem dependencia de NSSM). Em upgrades, um WildFly ja em execucao permanece ativo sem interrupcao.',
     False, False);
   OptionsPage.Add('Instalar e iniciar servico Windows "WonderAgent" automaticamente');
   OptionsPage.Add('Registrar tambem o WildFly como servico Windows (WinSW)');
   OptionsPage.Add('Habilitar painel web local em http://127.0.0.1:9898');
   OptionsPage.Add('Habilitar auto-update automatico do agente');
   OptionsPage.Values[0] := StrToBoolDef(GetPreviousData('InstallAgentService', 'true'), True);
-  OptionsPage.Values[1] := StrToBoolDef(GetPreviousData('WithWildflyService', 'true'), True);
+  OptionsPage.Values[1] := StrToBoolDef(GetPreviousData('WithWildflyService',
+    ReadExistingYamlValue(DefaultYaml, 'service-mode', 'true')), True);
   OptionsPage.Values[2] := StrToBoolDef(GetPreviousData('UiEnabled', 'true'), True);
   OptionsPage.Values[3] := StrToBoolDef(GetPreviousData('SelfUpdateEnabled', 'true'), True);
+  OptionsPage.CheckListBox.OnClickCheck := @OnOptionsClickCheck;
+  OnOptionsClickCheck(nil);
 end;
 
 procedure RegisterPreviousData(PreviousDataKey: Integer);
@@ -199,7 +216,7 @@ begin
   SetPreviousData(PreviousDataKey, 'DbUrl', Trim(DbPage.Values[0]));
   SetPreviousData(PreviousDataKey, 'DbUser', Trim(DbPage.Values[1]));
   SetPreviousData(PreviousDataKey, 'InstallAgentService', BoolToStrLower(OptionsPage.Values[0]));
-  SetPreviousData(PreviousDataKey, 'WithWildflyService', BoolToStrLower(OptionsPage.Values[1]));
+  SetPreviousData(PreviousDataKey, 'WithWildflyService', BoolToStrLower(IsEffectiveWildflyService));
   SetPreviousData(PreviousDataKey, 'UiEnabled', BoolToStrLower(OptionsPage.Values[2]));
   SetPreviousData(PreviousDataKey, 'SelfUpdateEnabled', BoolToStrLower(OptionsPage.Values[3]));
 end;
@@ -232,9 +249,29 @@ begin
   Result := Exec(IcaclsExe, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
 end;
 
+{ Testa abertura real para escrita exclusiva (detecta lock de imagem de executavel em execucao no Windows) }
+function IsFileUnlockedForWrite(const FilePath: string): Boolean;
+var
+  FS: TFileStream;
+begin
+  if not FileExists(FilePath) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  Result := False;
+  try
+    FS := TFileStream.Create(FilePath, fmOpenReadWrite or fmShareExclusive);
+    FS.Free;
+    Result := True;
+  except
+    Result := False;
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  AppDir, WrapperExe, ExePath: string;
+  AppDir, WrapperExe, ExePath, WinSwPath: string;
   ResultCode, Attempt: Integer;
 begin
   Result := '';
@@ -251,19 +288,27 @@ begin
     Exit;
   end;
 
-  // 2. Em upgrades, para o servico WonderAgent antes da extracao para liberar lock de wonderagent.exe
+  // 2. Em upgrades, para apenas o servico WonderAgent (sem derrubar o WildFly) e confirma liberacao de escrita
   WrapperExe := AppDir + '\WonderAgentService.exe';
   ExePath := AppDir + '\wonderagent.exe';
-  if FileExists(WrapperExe) then
-    Exec(WrapperExe, 'stop', AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode)
-  else
-    Exec(ExpandConstant('{sys}\sc.exe'), 'stop WonderAgent', AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  WinSwPath := AppDir + '\winsw.exe';
 
-  if FileExists(ExePath) then
+  if FileExists(WrapperExe) then
+    Exec(WrapperExe, 'stop', AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\sc.exe'), 'stop WonderAgent', AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
+  for Attempt := 1 to 30 do
   begin
-    for Attempt := 1 to 20 do
+    if IsFileUnlockedForWrite(ExePath) and IsFileUnlockedForWrite(WinSwPath) then Break;
+    Sleep(500);
+  end;
+
+  if not IsFileUnlockedForWrite(ExePath) then
+  begin
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM wonderagent.exe', AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    for Attempt := 1 to 10 do
     begin
-      if RenameFile(ExePath, ExePath) then Break;
+      if IsFileUnlockedForWrite(ExePath) and IsFileUnlockedForWrite(WinSwPath) then Break;
       Sleep(500);
     end;
   end;
@@ -272,12 +317,14 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ExePath, AppDir, InitParams, InstallParams: string;
+  EffectiveWildflySvc: Boolean;
   ResultCode: Integer;
 begin
   if CurStep = ssPostInstall then
   begin
     AppDir := ExpandConstant('{app}');
     ExePath := AppDir + '\wonderagent.exe';
+    EffectiveWildflySvc := IsEffectiveWildflyService;
 
     // Passa segredos via variaveis de ambiente (nao via linha de comando)
     SetEnvironmentVariableW('INIT_JWT_TOKEN', CentralPage.Values[2]);
@@ -292,7 +339,7 @@ begin
       ' --repo-url ' + QuoteArg(Trim(RepoPage.Values[0])) +
       ' --repo-user ' + QuoteArg(Trim(RepoPage.Values[1])) +
       ' --artifact-name ' + QuoteArg(Trim(RepoPage.Values[3])) +
-      ' --service-mode=' + BoolToStrLower(OptionsPage.Values[1]) +
+      ' --service-mode=' + BoolToStrLower(EffectiveWildflySvc) +
       ' --ui-enabled=' + BoolToStrLower(OptionsPage.Values[2]) +
       ' --self-update=' + BoolToStrLower(OptionsPage.Values[3]);
 
@@ -321,7 +368,7 @@ begin
         ' --winsw ' + QuoteArg(AppDir + '\winsw.exe') +
         ' --start';
 
-      if OptionsPage.Values[1] then
+      if EffectiveWildflySvc then
         InstallParams := InstallParams + ' --with-wildfly';
 
       if not Exec(ExePath, InstallParams, AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then

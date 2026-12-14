@@ -166,6 +166,8 @@ class LocalWebUiServerTest {
 
     @Test
     void postPoll_comOriginLocalETokenAdmin_executaPollNowDeFormaAssincrona() throws Exception {
+        when(orchestrator.pollNow(any())).thenReturn(true);
+
         HttpResponse<String> resp = http.send(
                 HttpRequest.newBuilder(uri("/api/actions/poll"))
                         .header("Origin", "http://127.0.0.1:" + uiServer.getActivePort())
@@ -176,6 +178,28 @@ class LocalWebUiServerTest {
 
         assertThat(resp.statusCode()).isEqualTo(202);
         verify(orchestrator, timeout(2000)).pollNow(any());
+    }
+
+    @Test
+    void postPoll_quandoOrchestratorRecusaNaCorrida_registraCanceladoEmVezDeConcluido() throws Exception {
+        when(orchestrator.isBusy()).thenReturn(false);
+        when(orchestrator.pollNow(any())).thenReturn(false);
+
+        HttpResponse<String> resp = http.send(
+                HttpRequest.newBuilder(uri("/api/actions/poll"))
+                        .header("Origin", "http://127.0.0.1:" + uiServer.getActivePort())
+                        .header(LocalWebUiServer.AUTH_HEADER, uiServer.getAuthToken())
+                        .POST(HttpRequest.BodyPublishers.noBody())
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(resp.statusCode()).isEqualTo(202);
+        verify(orchestrator, timeout(2000)).pollNow(any());
+
+        // Aguarda a thread da ação finalizar o registro no log de atividade
+        Thread.sleep(150);
+        HttpResponse<String> act = http.send(authenticatedGet("/api/activity"), HttpResponse.BodyHandlers.ofString());
+        assertThat(act.body()).contains("Cancelado");
+        assertThat(act.body()).doesNotContain("Concluído: Verificar atualização");
     }
 
     @Test
