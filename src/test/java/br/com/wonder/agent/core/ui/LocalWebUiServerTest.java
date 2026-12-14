@@ -14,17 +14,24 @@ import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.Socket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -68,17 +75,19 @@ class LocalWebUiServerTest {
     }
 
     @Test
-    void getIndex_retornaHtmlDoPainel() throws Exception {
+    void getIndex_retornaHtmlDoPainelComCsrfTokenEmbutido() throws Exception {
         HttpResponse<String> resp = http.send(
                 HttpRequest.newBuilder(uri("/")).GET().build(),
                 HttpResponse.BodyHandlers.ofString());
 
         assertThat(resp.statusCode()).isEqualTo(200);
         assertThat(resp.body()).contains("WonderAgent — Painel Local");
+        assertThat(resp.body()).contains(uiServer.getCsrfToken());
+        assertThat(resp.body()).doesNotContain("__CSRF_TOKEN__");
     }
 
     @Test
-    void getStatus_retornaJsonComEstadoVersaoEDbVersion() throws Exception {
+    void getStatus_retornaJsonComEstadoVersaoEDbVersionEReutilizaCacheDentroDoTtl() throws Exception {
         when(driver.detectState()).thenReturn(RuntimeState.RUNNING);
         when(driver.getInstalledVersion()).thenReturn("1.42.3");
         when(driver.healthCheck()).thenReturn(HealthStatus.ok());
@@ -94,27 +103,46 @@ class LocalWebUiServerTest {
         assertThat(resp.body()).contains("\"installedVersion\":\"1.42.3\"");
         assertThat(resp.body()).contains("\"dbVersion\":\"42\"");
         assertThat(resp.body()).contains("\"healthy\":true");
+
+        // Segunda chamada imediata usa o snapshot em cache sem acionar healthCheck() de novo
+        HttpResponse<String> resp2 = http.send(
+                HttpRequest.newBuilder(uri("/api/status")).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(resp2.statusCode()).isEqualTo(200);
+        verify(driver, times(1)).healthCheck();
     }
 
     @Test
-    void getLogs_retornaUltimasLinhasDoAgentLog() throws Exception {
+    void getLogs_retornaUltimasLinhasDoAgentLogMesmoEmArquivoGrande() throws Exception {
         Path logsDir = tempDir.resolve("logs");
         Files.createDirectories(logsDir);
-        Files.writeString(logsDir.resolve("agent.log"), "linha 1\nlinha 2\nlinha 3\n");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 1; i <= 1500; i++) {
+            sb.append("2026-12-14 INFO [wonderagent] linha de log número ").append(i).append("\r\n");
+        }
+        Path logFile = logsDir.resolve("agent.log");
+        Files.writeString(logFile, sb.toString(), StandardCharsets.UTF_8);
 
         HttpResponse<String> resp = http.send(
                 HttpRequest.newBuilder(uri("/api/logs?lines=20")).GET().build(),
                 HttpResponse.BodyHandlers.ofString());
 
         assertThat(resp.statusCode()).isEqualTo(200);
-        assertThat(resp.body()).contains("linha 1");
-        assertThat(resp.body()).contains("linha 3");
+        assertThat(resp.body()).contains("linha de log número 1500");
+        assertThat(resp.body()).contains("linha de log número 1481");
+        assertThat(resp.body()).doesNotContain("linha de log número 1480\"");
+
+        List<String> tailed = LocalWebUiServer.tailLines(logFile, 3);
+        assertThat(tailed).hasSize(3);
+        assertThat(tailed.get(2)).endsWith("1500");
     }
 
     @Test
-    void postPoll_executaPollNowDeFormaAssincrona() throws Exception {
+    void postPoll_comOriginLocalETokenCsrf_executaPollNowDeFormaAssincrona() throws Exception {
         HttpResponse<String> resp = http.send(
                 HttpRequest.newBuilder(uri("/api/actions/poll"))
+                        .header("Origin", "http://127.0.0.1:" + uiServer.getActivePort())
+                        .header(LocalWebUiServer.CSRF_HEADER, uiServer.getCsrfToken())
                         .POST(HttpRequest.BodyPublishers.noBody())
                         .build(),
                 HttpResponse.BodyHandlers.ofString());
@@ -124,15 +152,52 @@ class LocalWebUiServerTest {
     }
 
     @Test
-    void postAction_comOriginExterno_retorna403() throws Exception {
-        HttpResponse<String> resp = http.send(
+    void postAction_semOriginOuComOriginExternoOuSemTokenCsrf_retorna403() throws Exception {
+        // 1. Origin externo
+        HttpResponse<String> externalOrigin = http.send(
                 HttpRequest.newBuilder(uri("/api/actions/poll"))
                         .header("Origin", "https://evil.example.com")
+                        .header(LocalWebUiServer.CSRF_HEADER, uiServer.getCsrfToken())
                         .POST(HttpRequest.BodyPublishers.noBody())
                         .build(),
                 HttpResponse.BodyHandlers.ofString());
+        assertThat(externalOrigin.statusCode()).isEqualTo(403);
 
-        assertThat(resp.statusCode()).isEqualTo(403);
+        // 2. Origin ausente
+        HttpResponse<String> missingOrigin = http.send(
+                HttpRequest.newBuilder(uri("/api/actions/poll"))
+                        .header(LocalWebUiServer.CSRF_HEADER, uiServer.getCsrfToken())
+                        .POST(HttpRequest.BodyPublishers.noBody())
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(missingOrigin.statusCode()).isEqualTo(403);
+
+        // 3. Token CSRF ausente ou inválido
+        HttpResponse<String> badCsrf = http.send(
+                HttpRequest.newBuilder(uri("/api/actions/poll"))
+                        .header("Origin", "http://127.0.0.1:" + uiServer.getActivePort())
+                        .header(LocalWebUiServer.CSRF_HEADER, "token-invalido")
+                        .POST(HttpRequest.BodyPublishers.noBody())
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(badCsrf.statusCode()).isEqualTo(403);
+    }
+
+    @Test
+    void getLogsEStatus_comHostHeaderDnsRebinding_retorna403() throws Exception {
+        try (Socket sock = new Socket("127.0.0.1", uiServer.getActivePort())) {
+            OutputStream out = sock.getOutputStream();
+            String rawReq = "GET /api/logs HTTP/1.1\r\n"
+                    + "Host: rebind.attacker.example:" + uiServer.getActivePort() + "\r\n"
+                    + "Connection: close\r\n\r\n";
+            out.write(rawReq.getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+
+            BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
+            String statusLine = reader.readLine();
+            assertThat(statusLine).contains("403");
+        }
     }
 
     private URI uri(String path) {

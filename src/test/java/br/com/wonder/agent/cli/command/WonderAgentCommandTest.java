@@ -15,10 +15,12 @@ import org.junit.jupiter.api.io.TempDir;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import picocli.CommandLine.ExitCode;
 
 import java.nio.file.Path;
 import java.util.Optional;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -89,19 +91,29 @@ class WonderAgentCommandTest {
         @InjectMocks WonderAgentCommand.InstallCommand command;
 
         @Test
-        void run_comWinswAusente_naoPropagaExcecao() {
+        void call_comWinswAusente_retornaExitCodeNaoZero() {
             when(serviceManager.resolveWinswBinary(any(), any())).thenReturn(Optional.empty());
-            assertThatCode(() -> command.run()).doesNotThrowAnyException();
+            assertThat(command.call()).isEqualTo(ExitCode.SOFTWARE);
         }
 
         @Test
-        void run_comWinswPresenteEWithWildfly_instalaAmbosServicos() throws Exception {
+        void call_quandoServiceManagerFalha_retornaExitCodeNaoZero() throws Exception {
+            Path fakeWinsw = Path.of("/tmp/winsw.exe");
+            when(serviceManager.resolveWinswBinary(any(), any())).thenReturn(Optional.of(fakeWinsw));
+            doThrow(new WinSwServiceManager.ServiceException("acesso negado", null))
+                    .when(serviceManager).installAgentService(any(), any(), eq(fakeWinsw), eq(false));
+
+            assertThat(command.call()).isEqualTo(ExitCode.SOFTWARE);
+        }
+
+        @Test
+        void call_comWinswPresenteEWithWildfly_instalaAmbosServicosERetornaZero() throws Exception {
             Path fakeWinsw = Path.of("/tmp/winsw.exe");
             when(serviceManager.resolveWinswBinary(any(), any())).thenReturn(Optional.of(fakeWinsw));
             command.withWildfly = true;
             command.startAfterInstall = true;
 
-            command.run();
+            assertThat(command.call()).isEqualTo(ExitCode.OK);
 
             verify(serviceManager).installAgentService(any(), any(), eq(fakeWinsw), eq(true));
             verify(serviceManager).installWildflyService(any(), eq("WildFly"), any(), eq(fakeWinsw), eq(false));
@@ -114,16 +126,16 @@ class WonderAgentCommandTest {
         @InjectMocks WonderAgentCommand.UninstallCommand command;
 
         @Test
-        void run_comErroNoServiceManager_naoPropagaExcecao() throws Exception {
+        void call_comErroNoServiceManager_retornaExitCodeNaoZero() throws Exception {
             doThrow(new WinSwServiceManager.ServiceException("erro", null))
                     .when(serviceManager).uninstallAgentService(any());
-            assertThatCode(() -> command.run()).doesNotThrowAnyException();
+            assertThat(command.call()).isEqualTo(ExitCode.SOFTWARE);
         }
 
         @Test
-        void run_comWithWildfly_removeAmbosServicos() throws Exception {
+        void call_comWithWildfly_removeAmbosServicosERetornaZero() throws Exception {
             command.withWildfly = true;
-            command.run();
+            assertThat(command.call()).isEqualTo(ExitCode.OK);
             verify(serviceManager).uninstallAgentService(any());
             verify(serviceManager).uninstallWildflyService(any(), eq("WildFly"));
         }
@@ -135,7 +147,7 @@ class WonderAgentCommandTest {
         @InjectMocks WonderAgentCommand.InitCommand command;
 
         @Test
-        void run_nonInteractive_delegaAoInitializer(@TempDir Path tempDir) throws Exception {
+        void call_nonInteractive_delegaAoInitializerERetornaZero(@TempDir Path tempDir) throws Exception {
             command.nonInteractive = true;
             command.targetDir = tempDir.toString();
             command.clientId = "cli-01";
@@ -143,9 +155,18 @@ class WonderAgentCommandTest {
                     .thenReturn(new AgentConfigInitializer.InitResult(
                             tempDir.resolve("application.yaml"), tempDir.resolve(".env")));
 
-            command.run();
+            assertThat(command.call()).isEqualTo(ExitCode.OK);
 
             verify(initializer).writeConfiguration(any());
+        }
+
+        @Test
+        void call_quandoGravacaoFalha_retornaExitCodeNaoZero(@TempDir Path tempDir) throws Exception {
+            command.nonInteractive = true;
+            command.targetDir = tempDir.toString();
+            when(initializer.writeConfiguration(any())).thenThrow(new java.io.IOException("disco cheio"));
+
+            assertThat(command.call()).isEqualTo(ExitCode.SOFTWARE);
         }
     }
 
@@ -155,15 +176,24 @@ class WonderAgentCommandTest {
         @InjectMocks WonderAgentCommand.SelfUpdateCommand command;
 
         @Test
-        void run_delegaAoSelfUpdater() throws Exception {
+        void call_delegaAoSelfUpdaterERetornaZero() throws Exception {
             command.url = "https://repo/wonderagent-2.0.exe";
             command.version = "2.0.0";
             when(selfUpdater.applyUpdate(eq("2.0.0"), eq("https://repo/wonderagent-2.0.exe"), isNull(), isNull(), any()))
                     .thenReturn(true);
 
-            command.run();
+            assertThat(command.call()).isEqualTo(ExitCode.OK);
 
             verify(selfUpdater).applyUpdate(eq("2.0.0"), eq("https://repo/wonderagent-2.0.exe"), isNull(), isNull(), any());
+        }
+
+        @Test
+        void call_quandoSelfUpdateFalha_retornaExitCodeNaoZero() throws Exception {
+            command.url = "https://repo/wonderagent-2.0.exe";
+            when(selfUpdater.applyUpdate(any(), any(), any(), any(), any()))
+                    .thenThrow(new AgentSelfUpdater.SelfUpdateException("hash inválido", null));
+
+            assertThat(command.call()).isEqualTo(ExitCode.SOFTWARE);
         }
     }
 
@@ -173,25 +203,25 @@ class WonderAgentCommandTest {
         @InjectMocks WonderAgentCommand.DownloadServerCommand command;
 
         @Test
-        void run_comVersaoExplicita_delegaAoProvisionerComVersao() throws Exception {
+        void call_comVersaoExplicita_delegaAoProvisionerComVersao() throws Exception {
             command.version = "1.0.0-SNAPSHOT";
-            command.run();
+            assertThat(command.call()).isEqualTo(ExitCode.OK);
             verify(provisioner).downloadOnly(eq("1.0.0-SNAPSHOT"), any());
         }
 
         @Test
-        void run_semVersao_delegaAoProvisionerSemVersao() throws Exception {
+        void call_semVersao_delegaAoProvisionerSemVersao() throws Exception {
             command.version = null;
-            command.run();
+            assertThat(command.call()).isEqualTo(ExitCode.OK);
             verify(provisioner).downloadOnly(any(java.util.function.Consumer.class));
         }
 
         @Test
-        void run_quandoProvisioner_lancaExcecao_naoPropaga() throws Exception {
+        void call_quandoProvisionerLancaExcecao_retornaExitCodeNaoZero() throws Exception {
             command.version = "1.0.0-SNAPSHOT";
             doThrow(new WildflyProvisioner.ProvisioningException("erro", null))
                     .when(provisioner).downloadOnly(any(String.class), any());
-            assertThatCode(() -> command.run()).doesNotThrowAnyException();
+            assertThat(command.call()).isEqualTo(ExitCode.SOFTWARE);
         }
     }
 
@@ -201,25 +231,25 @@ class WonderAgentCommandTest {
         @InjectMocks WonderAgentCommand.ApplyServerCommand command;
 
         @Test
-        void run_comVersaoExplicita_delegaAoProvisioner() throws Exception {
+        void call_comVersaoExplicita_delegaAoProvisioner() throws Exception {
             command.version = "1.0.0-SNAPSHOT";
-            command.run();
+            assertThat(command.call()).isEqualTo(ExitCode.OK);
             verify(provisioner).applyFromCache(eq("1.0.0-SNAPSHOT"), any());
         }
 
         @Test
-        void run_semVersao_passaNullAoProvisioner() throws Exception {
+        void call_semVersao_passaNullAoProvisioner() throws Exception {
             command.version = null;
-            command.run();
+            assertThat(command.call()).isEqualTo(ExitCode.OK);
             verify(provisioner).applyFromCache(isNull(), any());
         }
 
         @Test
-        void run_quandoProvisioner_lancaExcecao_naoPropaga() throws Exception {
+        void call_quandoProvisionerLancaExcecao_retornaExitCodeNaoZero() throws Exception {
             command.version = null;
             doThrow(new WildflyProvisioner.ProvisioningException("sem cache", null))
                     .when(provisioner).applyFromCache(any(), any());
-            assertThatCode(() -> command.run()).doesNotThrowAnyException();
+            assertThat(command.call()).isEqualTo(ExitCode.SOFTWARE);
         }
     }
 
@@ -229,25 +259,25 @@ class WonderAgentCommandTest {
         @InjectMocks WonderAgentCommand.ProvisionarCommand command;
 
         @Test
-        void run_comVersaoExplicita_chamaEnsureVersion() throws Exception {
+        void call_comVersaoExplicita_chamaEnsureVersion() throws Exception {
             command.version = "1.0.0-SNAPSHOT";
-            command.run();
+            assertThat(command.call()).isEqualTo(ExitCode.OK);
             verify(provisioner).ensureVersion(eq("1.0.0-SNAPSHOT"), any());
         }
 
         @Test
-        void run_semVersao_chamaEnsureLatestVersion() throws Exception {
+        void call_semVersao_chamaEnsureLatestVersion() throws Exception {
             command.version = null;
-            command.run();
+            assertThat(command.call()).isEqualTo(ExitCode.OK);
             verify(provisioner).ensureLatestVersion(any());
         }
 
         @Test
-        void run_quandoProvisioner_lancaExcecao_naoPropaga() throws Exception {
+        void call_quandoProvisionerLancaExcecao_retornaExitCodeNaoZero() throws Exception {
             command.version = null;
             doThrow(new WildflyProvisioner.ProvisioningException("falha", null))
                     .when(provisioner).ensureLatestVersion(any());
-            assertThatCode(() -> command.run()).doesNotThrowAnyException();
+            assertThat(command.call()).isEqualTo(ExitCode.SOFTWARE);
         }
     }
 }

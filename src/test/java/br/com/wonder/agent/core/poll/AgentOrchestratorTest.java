@@ -259,6 +259,45 @@ class AgentOrchestratorTest {
         verifyNoInteractions(centralClient, deployPipeline, artifactDownloader);
     }
 
+    @Test
+    void pollNow_quandoCicloJaEmExecucao_naoExecutaEmParaleloNemLimpaFlagRunning() throws Exception {
+        java.util.concurrent.CountDownLatch insideFirstPoll = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch allowFirstPollFinish = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicInteger concurrentCalls = new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.concurrent.atomic.AtomicInteger maxConcurrent = new java.util.concurrent.atomic.AtomicInteger(0);
+
+        when(centralClient.fetchDesiredState("cliente-abc")).thenAnswer(inv -> {
+            int cur = concurrentCalls.incrementAndGet();
+            maxConcurrent.accumulateAndGet(cur, Math::max);
+            insideFirstPoll.countDown();
+            allowFirstPollFinish.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            concurrentCalls.decrementAndGet();
+            return desiredState;
+        });
+        when(driver.getInstalledVersion()).thenReturn("2.5.0");
+        when(driver.detectState()).thenReturn(RuntimeState.RUNNING);
+        when(driver.healthCheck()).thenReturn(HealthStatus.ok());
+        when(zsyncChecksumReader.readSha1(any())).thenReturn(java.util.Optional.empty());
+
+        Thread scheduledThread = new Thread(orchestrator::poll);
+        scheduledThread.start();
+        assertThat(insideFirstPoll.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+
+        // Dispara pollNow enquanto poll() ainda está em execução
+        java.util.List<String> progressMsgs = new java.util.ArrayList<>();
+        orchestrator.pollNow(progressMsgs::add);
+
+        // Um segundo poll() agendado também não pode entrar porque o primeiro ainda segura running=true
+        orchestrator.poll();
+
+        allowFirstPollFinish.countDown();
+        scheduledThread.join(3000);
+
+        assertThat(maxConcurrent.get()).isEqualTo(1);
+        assertThat(progressMsgs).anyMatch(m -> m.contains("em andamento"));
+        verify(centralClient, times(1)).fetchDesiredState("cliente-abc");
+    }
+
     private void setField(Object target, String fieldName, Object value) throws Exception {
         var field = target.getClass().getDeclaredField(fieldName);
         field.setAccessible(true);

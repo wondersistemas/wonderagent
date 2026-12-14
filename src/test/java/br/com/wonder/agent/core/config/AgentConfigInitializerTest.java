@@ -5,6 +5,11 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -13,7 +18,7 @@ class AgentConfigInitializerTest {
     @TempDir Path tempDir;
 
     @Test
-    void writeConfiguration_geraApplicationYamlEEnvComSegredos() throws Exception {
+    void writeConfiguration_geraApplicationYamlEEnvComSegredosEPermissoesRestritas() throws Exception {
         AgentConfigInitializer init = new AgentConfigInitializer();
         var params = new AgentConfigInitializer.InitParams(
                 tempDir,
@@ -31,7 +36,7 @@ class AgentConfigInitializerTest {
                 "WildFly",
                 "jdbc:oracle:thin:@//localhost:1521/ORCL",
                 "wonder",
-                "oracle-pass",
+                "oracle-pass!123!",
                 true,
                 9898,
                 true
@@ -59,8 +64,46 @@ class AgentConfigInitializerTest {
         assertThat(env).contains("WONDER_REPO_PASSWORD=repo-pass-123");
         assertThat(env).contains("DB_URL=jdbc:oracle:thin:@//localhost:1521/ORCL");
         assertThat(env).contains("DB_USERNAME=wonder");
-        assertThat(env).contains("DB_PASSWORD=oracle-pass");
+        assertThat(env).contains("DB_PASSWORD=oracle-pass!123!");
         assertThat(env).contains("WILDFLY_SERVICE_MODE=true");
+
+        if (Files.getFileAttributeView(result.envPath(), PosixFileAttributeView.class) != null) {
+            Set<PosixFilePermission> perms = Files.getPosixFilePermissions(result.envPath());
+            assertThat(perms).containsExactlyInAnyOrder(
+                    PosixFilePermission.OWNER_READ,
+                    PosixFilePermission.OWNER_WRITE);
+        }
+    }
+
+    @Test
+    void writeConfiguration_noWindowsRestringeAclDoEnvParaSystemEAdministradoresERemoveCrLf() throws Exception {
+        List<List<String>> aclCommands = new ArrayList<>();
+        AgentConfigInitializer init = new AgentConfigInitializer(cmd -> {
+            aclCommands.add(cmd);
+            return 0;
+        }, true);
+
+        var params = new AgentConfigInitializer.InitParams(
+                tempDir, "cli-1", "https://central", "token-linha1\r\nINJECTED_VAR=malicioso", "PT300S",
+                "http://repo", "user", "pass\nOUTRA=1", "wnfe.war", "http://localhost/health",
+                null, true, "WildFly", null, null, null, true, 9898, true);
+
+        var result = init.writeConfiguration(params);
+
+        assertThat(aclCommands).hasSize(1);
+        assertThat(aclCommands.get(0)).containsExactly(
+                "icacls.exe",
+                result.envPath().toAbsolutePath().toString(),
+                "/inheritance:r",
+                "/grant:r",
+                AgentConfigInitializer.SID_SYSTEM,
+                AgentConfigInitializer.SID_ADMINISTRATORS
+        );
+
+        List<String> lines = Files.readAllLines(result.envPath());
+        assertThat(lines).noneMatch(l -> l.startsWith("INJECTED_VAR="));
+        assertThat(lines).noneMatch(l -> l.startsWith("OUTRA="));
+        assertThat(lines).anyMatch(l -> l.equals("AGENT_JWT_TOKEN=token-linha1INJECTED_VAR=malicioso"));
     }
 
     @Test

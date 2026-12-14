@@ -222,6 +222,7 @@ public class WinSwServiceManager {
                   <startmode>Automatic</startmode>
                   <delayedAutoStart>true</delayedAutoStart>
                   <stoptimeout>30sec</stoptimeout>
+                  <stopparentprocessfirst>true</stopparentprocessfirst>
                   <logpath>%s</logpath>
                   <log mode="roll-by-size">
                     <sizeThreshold>10240</sizeThreshold>
@@ -271,7 +272,7 @@ public class WinSwServiceManager {
     public static String renderWildflyLauncherCmd(Path wildflyHome) {
         String wfHome = wildflyHome.toAbsolutePath().toString();
         return "@echo off\r\n"
-                + "setlocal enabledelayedexpansion\r\n"
+                + "setlocal disabledelayedexpansion\r\n"
                 + "set \"WILDFLY_HOME=" + wfHome + "\"\r\n"
                 + "set \"NOPAUSE=true\"\r\n"
                 + "if exist \"%WILDFLY_HOME%\\.env\" (\r\n"

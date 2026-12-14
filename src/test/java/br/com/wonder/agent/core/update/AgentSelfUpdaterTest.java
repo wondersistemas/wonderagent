@@ -11,12 +11,19 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.http.HttpRequest;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -28,16 +35,24 @@ class AgentSelfUpdaterTest {
     HttpServer server;
     int port;
 
+    HttpServer externalServer;
+    int externalPort;
+
     @BeforeEach
     void setUp() throws Exception {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         port = server.getAddress().getPort();
         server.start();
+
+        externalServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        externalPort = externalServer.getAddress().getPort();
+        externalServer.start();
     }
 
     @AfterEach
     void tearDown() {
         server.stop(0);
+        externalServer.stop(0);
     }
 
     @Test
@@ -47,7 +62,8 @@ class AgentSelfUpdaterTest {
 
         DesiredState desired = new DesiredState(
                 "wnfe", "2.0.0", "http://repo/wnfe.war", "wildfly", null, null,
-                "1.0.0", "http://127.0.0.1:" + port + "/wonderagent.exe", null);
+                "1.0.0", "http://127.0.0.1:" + port + "/wonderagent.exe",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
 
         boolean triggered = updater.checkAndApply(desired, msg -> {});
 
@@ -56,7 +72,42 @@ class AgentSelfUpdaterTest {
     }
 
     @Test
-    void applyUpdate_baixaValidaSha256GeraScriptComRollbackEDisparaPowerShell() throws Exception {
+    void checkAndApply_quandoSha256Ausente_recusaAutoUpdateAutomatico() throws Exception {
+        List<List<String>> launched = new ArrayList<>();
+        AgentSelfUpdater updater = configuredUpdater(launched, true);
+
+        DesiredState desired = new DesiredState(
+                "wnfe", "2.0.0", "http://repo/wnfe.war", "wildfly", null, null,
+                "1.2.0", "http://127.0.0.1:" + port + "/wonderagent-1.2.0.exe", null);
+
+        List<String> messages = new ArrayList<>();
+        boolean triggered = updater.checkAndApply(desired, messages::add);
+
+        assertThat(triggered).isFalse();
+        assertThat(launched).isEmpty();
+        assertThat(messages).anyMatch(m -> m.contains("agentSha256"));
+    }
+
+    @Test
+    void applyUpdate_semSha256EUrlForaDeOrigemConfiavel_recusaDownload() throws Exception {
+        Path targetExe = tempDir.resolve("wonderagent.exe");
+        Files.writeString(targetExe, "old-binary");
+
+        List<List<String>> launched = new ArrayList<>();
+        AgentSelfUpdater updater = configuredUpdater(launched, true);
+
+        assertThatThrownBy(() -> updater.applyUpdate(
+                "manual",
+                "http://127.0.0.1:" + externalPort + "/untrusted.exe",
+                null,
+                targetExe,
+                msg -> {}))
+                .isInstanceOf(AgentSelfUpdater.SelfUpdateException.class)
+                .hasMessageContaining("sem SHA-256 recusada");
+    }
+
+    @Test
+    void applyUpdate_baixaValidaSha256GeraScriptComRollbackEDisparaForaDaArvoreViaWmi() throws Exception {
         byte[] payload = "MZ-fake-windows-pe-binary-v2".getBytes(StandardCharsets.UTF_8);
         server.createContext("/wonderagent-2.0.0.exe", ex -> {
             ex.sendResponseHeaders(200, payload.length);
@@ -83,7 +134,9 @@ class AgentSelfUpdaterTest {
 
         assertThat(triggered).isTrue();
         assertThat(launched).hasSize(1);
-        assertThat(launched.get(0)).contains("powershell.exe", "-ExecutionPolicy", "Bypass", "-File");
+        assertThat(launched.get(0)).contains("powershell.exe", "-ExecutionPolicy", "Bypass", "-Command");
+        assertThat(String.join(" ", launched.get(0)))
+                .contains("Invoke-CimMethod -ClassName Win32_Process -MethodName Create");
 
         Path scriptPath = tempDir.resolve("downloads").resolve("apply-agent-update.ps1");
         assertThat(scriptPath).exists();
@@ -92,6 +145,110 @@ class AgentSelfUpdaterTest {
         assertThat(script).contains("iniciando rollback");
         assertThat(script).contains("WonderAgentService.exe");
         assertThat(script).contains(targetExe.toAbsolutePath().toString());
+    }
+
+    @Test
+    void attachAuthHeader_comparaOrigemExataENaoVazaEmPrefixoEnganosoNemRedirectExterno() throws Exception {
+        byte[] payload = "MZ-redirected-binary".getBytes(StandardCharsets.UTF_8);
+        Path tmpFile = tempDir.resolve("redir.bin");
+        Files.write(tmpFile, payload);
+        String expectedSha256 = AgentSelfUpdater.sha256(tmpFile);
+
+        AtomicReference<String> centralAuthSeen = new AtomicReference<>();
+        AtomicReference<String> externalAuthSeen = new AtomicReference<>();
+
+        server.createContext("/agent.exe", ex -> {
+            centralAuthSeen.set(ex.getRequestHeaders().getFirst("Authorization"));
+            ex.getResponseHeaders().set("Location", "http://127.0.0.1:" + externalPort + "/bucket/agent.exe");
+            ex.sendResponseHeaders(302, -1);
+            ex.close();
+        });
+        externalServer.createContext("/bucket/agent.exe", ex -> {
+            externalAuthSeen.set(ex.getRequestHeaders().getFirst("Authorization"));
+            ex.sendResponseHeaders(200, payload.length);
+            ex.getResponseBody().write(payload);
+            ex.getResponseBody().close();
+        });
+
+        Path targetExe = tempDir.resolve("wonderagent.exe");
+        Files.writeString(targetExe, "old-binary");
+
+        List<List<String>> launched = new ArrayList<>();
+        AgentSelfUpdater updater = configuredUpdater(launched, true);
+        setField(updater, "centralUrl", "http://127.0.0.1:" + port);
+        setField(updater, "jwtToken", Optional.of("secret-jwt"));
+
+        // 1) Prefixo falso de host não deve receber o Bearer JWT
+        HttpRequest.Builder spoofReq = HttpRequest.newBuilder(URI.create("https://deploy.wonder.com.br.attacker.net/x.exe"));
+        setField(updater, "centralUrl", "https://deploy.wonder.com.br");
+        updater.attachAuthHeaderIfMatching(URI.create("https://deploy.wonder.com.br.attacker.net/x.exe"), spoofReq);
+        assertThat(spoofReq.build().headers().firstValue("Authorization")).isEmpty();
+
+        // 2) Redirect para outra origem (porta diferente) não deve propagar Authorization
+        setField(updater, "centralUrl", "http://127.0.0.1:" + port);
+        boolean triggered = updater.applyUpdate(
+                "2.1.0",
+                "http://127.0.0.1:" + port + "/agent.exe",
+                expectedSha256,
+                targetExe,
+                msg -> {});
+
+        assertThat(triggered).isTrue();
+        assertThat(centralAuthSeen.get()).isEqualTo("Bearer secret-jwt");
+        assertThat(externalAuthSeen.get()).isNull();
+    }
+
+    @Test
+    void checkAndApply_aplicaBackoffAposTentativaAnteriorERecusaVersaoEmpacotadaDivergente() throws Exception {
+        byte[] payload = "MZ-binary-wrong-version".getBytes(StandardCharsets.UTF_8);
+        server.createContext("/wonderagent-1.2.0.exe", ex -> {
+            ex.sendResponseHeaders(200, payload.length);
+            ex.getResponseBody().write(payload);
+            ex.getResponseBody().close();
+        });
+
+        Path tmpFile = tempDir.resolve("v120.bin");
+        Files.write(tmpFile, payload);
+        String sha256 = AgentSelfUpdater.sha256(tmpFile);
+
+        Files.writeString(tempDir.resolve("wonderagent.exe"), "old-binary");
+
+        List<List<String>> launched = new ArrayList<>();
+        Instant t0 = Instant.parse("2026-12-14T12:00:00Z");
+        AtomicReference<Instant> nowRef = new AtomicReference<>(t0);
+        Clock testClock = new Clock() {
+            @Override public ZoneOffset getZone() { return ZoneOffset.UTC; }
+            @Override public Clock withZone(java.time.ZoneId zone) { return this; }
+            @Override public Instant instant() { return nowRef.get(); }
+        };
+
+        // Probe reporta 1.1.0 quando o central pediu 1.2.0 → deve recusar e gravar tentativa para backoff
+        AgentSelfUpdater mismatchUpdater = new AgentSelfUpdater(
+                launched::add, (exe, dir) -> "1.1.0", testClock, true);
+        configureFields(mismatchUpdater);
+
+        DesiredState desired = new DesiredState(
+                "wnfe", "2.0.0", "http://repo/wnfe.war", "wildfly", null, null,
+                "1.2.0", "http://127.0.0.1:" + port + "/wonderagent-1.2.0.exe", sha256);
+
+        assertThat(mismatchUpdater.checkAndApply(desired, msg -> {})).isFalse();
+        assertThat(launched).isEmpty();
+
+        // Próximo poll 5 minutos depois: deve pular por backoff sem nem tentar aplicar novamente
+        nowRef.set(t0.plus(Duration.ofMinutes(5)));
+        AgentSelfUpdater validProbeUpdater = new AgentSelfUpdater(
+                launched::add, (exe, dir) -> "1.2.0", testClock, true);
+        configureFields(validProbeUpdater);
+
+        List<String> backoffMsgs = new ArrayList<>();
+        assertThat(validProbeUpdater.checkAndApply(desired, backoffMsgs::add)).isFalse();
+        assertThat(launched).isEmpty();
+        assertThat(backoffMsgs).anyMatch(m -> m.contains("backoff"));
+
+        // Após expirar 1h de backoff, nova tentativa com probe válido deve suceder
+        nowRef.set(t0.plus(Duration.ofMinutes(65)));
+        assertThat(validProbeUpdater.checkAndApply(desired, msg -> {})).isTrue();
+        assertThat(launched).hasSize(1);
     }
 
     @Test
@@ -160,8 +317,23 @@ class AgentSelfUpdaterTest {
         assertThat(updated.agentSha256()).isEqualTo("abcdef");
     }
 
+    @Test
+    void extractVersionFromProbeOutput_ignoraLinhasDeLogQuarkusERetornaVersaoLimpa() {
+        String raw = """
+                2026-12-14 17:35:06,915 INFO  [io.quarkus] (main) wonderagent 1.2.0 started
+                1.2.0
+                2026-12-14 17:35:07,081 INFO  [io.quarkus] (main) wonderagent stopped in 0.022s
+                """;
+        assertThat(AgentSelfUpdater.extractVersionFromProbeOutput(raw)).isEqualTo("1.2.0");
+    }
+
     private AgentSelfUpdater configuredUpdater(List<List<String>> launched, boolean windows) throws Exception {
         AgentSelfUpdater u = new AgentSelfUpdater(launched::add, windows);
+        configureFields(u);
+        return u;
+    }
+
+    private void configureFields(AgentSelfUpdater u) throws Exception {
         setField(u, "currentVersion", "1.0.0");
         setField(u, "agentHome", tempDir.toString());
         setField(u, "centralUrl", "https://deploy.wonder.com.br");
@@ -171,7 +343,6 @@ class AgentSelfUpdaterTest {
         setField(u, "repositoryUrl", Optional.empty());
         setField(u, "repositoryUsername", Optional.empty());
         setField(u, "repositoryPassword", Optional.empty());
-        return u;
     }
 
     private void setField(Object target, String name, Object value) throws Exception {

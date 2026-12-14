@@ -38,6 +38,7 @@ class WinSwServiceManagerTest {
         String xml = Files.readString(wrapperXml);
         assertThat(xml).contains("<id>WonderAgent</id>");
         assertThat(xml).contains("<executable>" + fakeAgent.toAbsolutePath() + "</executable>");
+        assertThat(xml).contains("<stopparentprocessfirst>true</stopparentprocessfirst>");
         assertThat(xml).contains("roll-by-size");
         assertThat(xml).contains("<onfailure action=\"restart\"");
 
@@ -66,6 +67,8 @@ class WinSwServiceManagerTest {
         assertThat(wrapperXml).exists();
 
         String cmd = Files.readString(launcher);
+        assertThat(cmd).contains("setlocal disabledelayedexpansion");
+        assertThat(cmd).doesNotContain("enabledelayedexpansion");
         assertThat(cmd).contains("NOPAUSE=true");
         assertThat(cmd).contains(".env");
         assertThat(cmd).contains("standalone.bat");

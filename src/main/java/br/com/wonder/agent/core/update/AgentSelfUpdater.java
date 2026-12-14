@@ -8,6 +8,7 @@ import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -16,34 +17,48 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
+import java.util.Properties;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 /**
  * Gerencia auto-atualização segura do próprio executável wonderagent.exe no Windows.
  *
  * Fluxo:
- *   1. Compara DesiredState.agentVersion com agent.version atual.
- *   2. Baixa o novo .exe para {download.temp-dir}/wonderagent-{versao}.exe.
- *   3. Valida integridade via SHA-256 (quando agentSha256 é fornecido).
- *   4. Gera e dispara um script PowerShell desacoplado que:
- *        - para o serviço WonderAgent (WinSW / sc.exe)
- *        - cria backup wonderagent.exe.bak
- *        - substitui wonderagent.exe (com retries para locks do Windows)
- *        - inicia o serviço WonderAgent e confirma RUNNING
- *        - faz rollback automático para wonderagent.exe.bak se falhar
+ *   1. Compara DesiredState.agentVersion com agent.version atual e consulta histórico/backoff
+ *      de tentativas anteriores (.self-update-state.properties) para evitar loops de reinício.
+ *   2. Exige SHA-256 válido em atualizações automáticas (e exige origem confiável se omitido via CLI).
+ *   3. Baixa o novo .exe tratando redirects manualmente para nunca vazar Authorization entre origens.
+ *   4. Valida integridade via SHA-256 e confere se o binário empacota a versão esperada (--version).
+ *   5. Gera e dispara um script PowerShell fora da árvore/Job Object do WinSW (via WMI Win32_Process.Create)
+ *      que para o serviço, faz backup, substitui o binário, reinicia e executa rollback se falhar.
  */
 @Slf4j
 @ApplicationScoped
 public class AgentSelfUpdater {
 
+    static final String STATE_FILE_NAME = ".self-update-state.properties";
+    static final int MAX_ATTEMPTS_PER_TARGET = 3;
+    private static final int MAX_REDIRECTS = 5;
+    private static final Pattern SHA256_HEX_PATTERN = Pattern.compile("^[0-9a-fA-F]{64}$");
+
     @FunctionalInterface
     interface ScriptLauncher {
         void launch(List<String> command) throws IOException;
+    }
+
+    @FunctionalInterface
+    interface BinaryVersionProbe {
+        String probeVersion(Path executable, Path workingDir) throws IOException, InterruptedException;
     }
 
     @ConfigProperty(name = "agent.version", defaultValue = "1.0.0-SNAPSHOT")
@@ -74,21 +89,41 @@ public class AgentSelfUpdater {
     Optional<String> repositoryPassword;
 
     private final ScriptLauncher launcher;
+    private final BinaryVersionProbe versionProbe;
+    private final Clock clock;
     private final boolean windowsOverride;
     private final boolean useWindowsOverride;
 
     public AgentSelfUpdater() {
-        this.launcher = cmd -> new ProcessBuilder(cmd)
-                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                .redirectError(ProcessBuilder.Redirect.DISCARD)
-                .start();
+        this.launcher = cmd -> {
+            Process proc = new ProcessBuilder(cmd)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                    .start();
+            try {
+                // O comando bootstrap apenas invoca Win32_Process.Create e encerra rapidamente
+                proc.waitFor(15, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        this.versionProbe = AgentSelfUpdater::defaultProbeBinaryVersion;
+        this.clock = Clock.systemUTC();
         this.useWindowsOverride = false;
         this.windowsOverride = false;
     }
 
     // Visível para testes unitários
     AgentSelfUpdater(ScriptLauncher launcher, boolean simulateWindows) {
+        this(launcher, null, Clock.systemUTC(), simulateWindows);
+    }
+
+    // Visível para testes unitários com controle de relógio e probe de versão
+    AgentSelfUpdater(ScriptLauncher launcher, BinaryVersionProbe versionProbe,
+                     Clock clock, boolean simulateWindows) {
         this.launcher = launcher;
+        this.versionProbe = versionProbe;
+        this.clock = clock != null ? clock : Clock.systemUTC();
         this.useWindowsOverride = true;
         this.windowsOverride = simulateWindows;
     }
@@ -107,30 +142,72 @@ public class AgentSelfUpdater {
         if (targetVersion == null || targetVersion.isBlank() || url == null || url.isBlank()) {
             return false;
         }
-        if (targetVersion.trim().equals(currentVersion)) {
+        String trimmedVersion = targetVersion.trim();
+        if (trimmedVersion.equals(currentVersion)) {
+            clearAttemptStateIfPresent();
             log.debug("Agente já está na versão desejada ({})", currentVersion);
             return false;
         }
 
+        String sha256 = desired.agentSha256();
+        if (sha256 == null || sha256.isBlank()) {
+            log.error("Auto-update do agente para {} recusado: DesiredState não informou agentSha256", trimmedVersion);
+            progress.accept("AVISO: auto-update do agente recusado — agentSha256 obrigatório não informado pelo servidor central.");
+            return false;
+        }
+
+        String trimmedSha = sha256.trim();
+        if (shouldSkipDueToBackoff(trimmedVersion, trimmedSha, progress)) {
+            return false;
+        }
+
         try {
-            return applyUpdate(targetVersion.trim(), url.trim(), desired.agentSha256(), null, progress);
+            return applyUpdateInternal(trimmedVersion, url.trim(), trimmedSha, null, true, true, progress);
         } catch (SelfUpdateException e) {
-            log.error("Auto-update do agente para {} falhou: {}", targetVersion, e.getMessage(), e);
+            log.error("Auto-update do agente para {} falhou: {}", trimmedVersion, e.getMessage(), e);
             progress.accept("AVISO: falha no auto-update do agente: " + e.getMessage());
             return false;
         }
     }
 
     /**
-     * Baixa o novo executável da URL informada, valida SHA-256 (se fornecido) e dispara o updater.
+     * Baixa o novo executável da URL informada, valida SHA-256 e dispara o updater (uso via CLI manual).
+     * Quando {@code expectedSha256} não é informado, a URL deve pertencer estritamente ao servidor central
+     * ou ao repositório configurado.
      */
     public boolean applyUpdate(String targetVersion, String url, String expectedSha256,
                                Path explicitTargetExe, Consumer<String> progress) throws SelfUpdateException {
+        boolean verifyPackagedVersion = targetVersion != null
+                && !targetVersion.isBlank()
+                && !"manual".equalsIgnoreCase(targetVersion.trim())
+                && !"latest".equalsIgnoreCase(targetVersion.trim());
+        return applyUpdateInternal(targetVersion, url, expectedSha256, explicitTargetExe,
+                false, verifyPackagedVersion, progress);
+    }
+
+    private boolean applyUpdateInternal(String targetVersion, String url, String expectedSha256,
+                                        Path explicitTargetExe, boolean requireSha256,
+                                        boolean verifyPackagedVersion, Consumer<String> progress)
+            throws SelfUpdateException {
         if (!isWindows()) {
             log.info("Auto-update do agente só é executado automaticamente no Windows (SO atual: {})",
                     System.getProperty("os.name"));
             progress.accept("Auto-update ignorado fora do Windows.");
             return false;
+        }
+
+        URI parsedUrl = parseHttpUri(url);
+        boolean hasSha = expectedSha256 != null && !expectedSha256.isBlank();
+        if (requireSha256 && !hasSha) {
+            throw new SelfUpdateException("Checksum SHA-256 é obrigatório para auto-update automático", null);
+        }
+        if (hasSha && !SHA256_HEX_PATTERN.matcher(expectedSha256.trim()).matches()) {
+            throw new SelfUpdateException("Formato de SHA-256 inválido (esperado 64 caracteres hexadecimais)", null);
+        }
+        if (!hasSha && !isTrustedUpdateUri(parsedUrl)) {
+            throw new SelfUpdateException(
+                    "Atualização sem SHA-256 recusada: a URL deve pertencer ao servidor central ou repositório configurado",
+                    null);
         }
 
         Path targetExe = resolveTargetExecutable(explicitTargetExe);
@@ -141,19 +218,28 @@ public class AgentSelfUpdater {
         }
 
         String safeVersion = (targetVersion != null && !targetVersion.isBlank())
-                ? targetVersion.replaceAll("[^a-zA-Z0-9._-]", "_")
+                ? targetVersion.trim().replaceAll("[^a-zA-Z0-9._-]", "_")
                 : "latest";
 
         Path stagingDir = Path.of(tempDir);
         Path stagedExe = stagingDir.resolve("wonderagent-" + safeVersion + ".exe");
 
         progress.accept("Baixando nova versão do WonderAgent (" + safeVersion + ")...");
-        log.info("Iniciando auto-update do agente: {} → {} ({})", currentVersion, safeVersion, url);
-        downloadFile(url, stagedExe);
+        log.info("Iniciando auto-update do agente: {} → {} ({})", currentVersion, safeVersion, parsedUrl);
+        downloadFile(parsedUrl, stagedExe);
 
-        if (expectedSha256 != null && !expectedSha256.isBlank()) {
+        if (hasSha) {
             verifySha256(stagedExe, expectedSha256.trim());
             progress.accept("Checksum SHA-256 verificado.");
+        }
+
+        if (verifyPackagedVersion && versionProbe != null) {
+            verifyPackagedExecutableVersion(stagedExe, stagingDir, targetVersion.trim(), expectedSha256);
+            progress.accept("Versão empacotada no novo executável confirmada (" + targetVersion.trim() + ").");
+        }
+
+        if (requireSha256) {
+            recordAttempt(targetVersion.trim(), expectedSha256.trim());
         }
 
         Path workDir = targetExe.getParent() != null ? targetExe.getParent() : Path.of(agentHome);
@@ -167,19 +253,208 @@ public class AgentSelfUpdater {
             Files.writeString(scriptFile, script, StandardCharsets.UTF_8);
 
             progress.accept("Agendando troca do executável e reinício do serviço " + WinSwServiceManager.AGENT_SERVICE_ID + "...");
-            launcher.launch(List.of(
-                    "powershell.exe",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy", "Bypass",
-                    "-WindowStyle", "Hidden",
-                    "-File", scriptFile.toAbsolutePath().toString()
-            ));
-            log.info("Script de auto-update disparado: {} (log em {})", scriptFile, logFile);
+            launcher.launch(buildDetachedLaunchCommand(scriptFile));
+            log.info("Script de auto-update disparado fora da árvore do serviço: {} (log em {})", scriptFile, logFile);
             return true;
         } catch (IOException e) {
             throw new SelfUpdateException("Falha ao disparar script de auto-update: " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * Monta comando PowerShell curto que cria o processo do updater via WMI/CIM ({@code Win32_Process.Create}).
+     * Processos criados por {@code Win32_Process.Create} nascem sob {@code WmiPrvSE.exe}, completamente
+     * fora da árvore de processos e do Job Object do WinSW — sobrevivendo a {@code WonderAgentService.exe stop}.
+     * Inclui fallback para {@code Start-Process} caso o serviço WMI não esteja disponível.
+     */
+    static List<String> buildDetachedLaunchCommand(Path scriptFile) {
+        String absScript = scriptFile.toAbsolutePath().toString();
+        String wmiCmdLine = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \""
+                + absScript.replace("\"", "`\"") + "\"";
+        String bootstrap = "$cmd = '" + psEscape(wmiCmdLine) + "'; "
+                + "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd } -ErrorAction SilentlyContinue; "
+                + "if (-not $r -or $r.ReturnValue -ne 0) { "
+                + "Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden "
+                + "-ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File','" + psEscape(absScript) + "') "
+                + "}";
+        return List.of(
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy", "Bypass",
+                "-WindowStyle", "Hidden",
+                "-Command", bootstrap
+        );
+    }
+
+    private void verifyPackagedExecutableVersion(Path stagedExe, Path stagingDir,
+                                                 String expectedVersion, String expectedSha256)
+            throws SelfUpdateException {
+        try {
+            String reported = versionProbe.probeVersion(stagedExe, stagingDir);
+            if (reported == null || reported.isBlank()) {
+                return;
+            }
+            String normalized = reported.trim();
+            if (!normalized.equals(expectedVersion) && !normalized.endsWith(" " + expectedVersion)) {
+                deleteQuietly(stagedExe);
+                if (expectedSha256 != null && !expectedSha256.isBlank()) {
+                    recordAttempt(expectedVersion, expectedSha256.trim());
+                }
+                throw new SelfUpdateException(
+                        "Versão empacotada no novo executável ('" + normalized
+                                + "') difere da versão solicitada ('" + expectedVersion + "')",
+                        null);
+            }
+        } catch (SelfUpdateException e) {
+            throw e;
+        } catch (Exception e) {
+            deleteQuietly(stagedExe);
+            if (expectedSha256 != null && !expectedSha256.isBlank()) {
+                recordAttempt(expectedVersion, expectedSha256.trim());
+            }
+            throw new SelfUpdateException("Novo executável falhou na verificação prévia (--version): " + e.getMessage(), e);
+        }
+    }
+
+    private static void deleteQuietly(Path file) {
+        if (file == null) return;
+        try {
+            Files.deleteIfExists(file);
+        } catch (IOException ignored) {}
+    }
+
+    private static String defaultProbeBinaryVersion(Path executable, Path workingDir)
+            throws IOException, InterruptedException {
+        ProcessBuilder pb = new ProcessBuilder(executable.toAbsolutePath().toString(), "--version");
+        if (workingDir != null && Files.isDirectory(workingDir)) {
+            pb.directory(workingDir.toFile());
+        }
+        // Garante leitura limpa da versão embutida no binário, sem logs do Quarkus nem config externa
+        pb.environment().remove("QUARKUS_CONFIG_LOCATIONS");
+        pb.environment().remove("AGENT_VERSION");
+        pb.environment().put("QUARKUS_LOG_CONSOLE_ENABLE", "false");
+        pb.redirectError(ProcessBuilder.Redirect.DISCARD);
+        Process proc = pb.start();
+        byte[] out;
+        try (InputStream in = proc.getInputStream()) {
+            out = in.readAllBytes();
+        }
+        boolean finished = proc.waitFor(20, TimeUnit.SECONDS);
+        if (!finished) {
+            proc.destroyForcibly();
+            throw new IOException("Timeout ao executar --version no novo binário");
+        }
+        if (proc.exitValue() != 0) {
+            throw new IOException("Código de saída " + proc.exitValue() + " ao verificar --version");
+        }
+        return extractVersionFromProbeOutput(new String(out, StandardCharsets.UTF_8));
+    }
+
+    static String extractVersionFromProbeOutput(String rawOutput) {
+        if (rawOutput == null) return null;
+        String candidate = null;
+        for (String line : rawOutput.split("\\R")) {
+            String trimmed = line.trim();
+            if (trimmed.isEmpty()
+                    || "${agent.version}".equals(trimmed)
+                    || trimmed.startsWith("WARNING:")
+                    || trimmed.contains("[io.quarkus")
+                    || trimmed.contains(" INFO ")
+                    || trimmed.contains(" WARN ")) {
+                continue;
+            }
+            candidate = trimmed;
+        }
+        return candidate;
+    }
+
+    private boolean shouldSkipDueToBackoff(String targetVersion, String sha256, Consumer<String> progress) {
+        Path stateFile = stateFilePath();
+        if (!Files.isRegularFile(stateFile)) return false;
+
+        Properties props = new Properties();
+        try (InputStream in = Files.newInputStream(stateFile)) {
+            props.load(in);
+        } catch (IOException e) {
+            log.debug("Não foi possível ler {}: {}", stateFile, e.getMessage());
+            return false;
+        }
+
+        String lastVersion = props.getProperty("version", "");
+        String lastSha = props.getProperty("sha256", "");
+        if (!targetVersion.equals(lastVersion) || !sha256.equalsIgnoreCase(lastSha)) {
+            return false;
+        }
+
+        int attempts = parseIntSafe(props.getProperty("attempts"), 0);
+        long lastEpoch = parseLongSafe(props.getProperty("lastAttemptEpochSeconds"), 0L);
+        if (attempts >= MAX_ATTEMPTS_PER_TARGET) {
+            String msg = "Auto-update para " + targetVersion + " suspenso após " + attempts
+                    + " tentativas sem sucesso (aguardando nova versão ou novo checksum no servidor central).";
+            log.warn(msg);
+            progress.accept("AVISO: " + msg);
+            return true;
+        }
+
+        if (attempts > 0 && lastEpoch > 0) {
+            // Backoff progressivo: 1h após 1ª tentativa falha/revertida, 6h após 2ª tentativa
+            long backoffSeconds = attempts == 1 ? 3600L : 21600L;
+            long elapsed = Math.max(0L, Instant.now(clock).getEpochSecond() - lastEpoch);
+            if (elapsed < backoffSeconds) {
+                long remainingMin = Math.max(1L, (backoffSeconds - elapsed + 59) / 60);
+                log.info("Auto-update para {} já tentado há {}s (tentativa {}/{}) — aguardando backoff (~{} min restantes)",
+                        targetVersion, elapsed, attempts, MAX_ATTEMPTS_PER_TARGET, remainingMin);
+                progress.accept("Auto-update para " + targetVersion + " em backoff (" + remainingMin + " min restantes).");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void recordAttempt(String targetVersion, String sha256) {
+        Path stateFile = stateFilePath();
+        Properties existing = new Properties();
+        if (Files.isRegularFile(stateFile)) {
+            try (InputStream in = Files.newInputStream(stateFile)) {
+                existing.load(in);
+            } catch (IOException ignored) {}
+        }
+
+        int prevAttempts = 0;
+        if (targetVersion.equals(existing.getProperty("version", ""))
+                && sha256.equalsIgnoreCase(existing.getProperty("sha256", ""))) {
+            prevAttempts = parseIntSafe(existing.getProperty("attempts"), 0);
+        }
+
+        Properties updated = new Properties();
+        updated.setProperty("version", targetVersion);
+        updated.setProperty("sha256", sha256.toLowerCase(Locale.ROOT));
+        updated.setProperty("attempts", String.valueOf(prevAttempts + 1));
+        updated.setProperty("lastAttemptEpochSeconds", String.valueOf(Instant.now(clock).getEpochSecond()));
+
+        try {
+            if (stateFile.getParent() != null) {
+                Files.createDirectories(stateFile.getParent());
+            }
+            try (OutputStream out = Files.newOutputStream(stateFile)) {
+                updated.store(out, "WonderAgent self-update attempt state");
+            }
+        } catch (IOException e) {
+            log.warn("Não foi possível persistir estado de auto-update em {}: {}", stateFile, e.getMessage());
+        }
+    }
+
+    private void clearAttemptStateIfPresent() {
+        try {
+            Files.deleteIfExists(stateFilePath());
+        } catch (IOException e) {
+            log.debug("Não foi possível remover estado antigo de self-update: {}", e.getMessage());
+        }
+    }
+
+    private Path stateFilePath() {
+        return Path.of(agentHome, STATE_FILE_NAME);
     }
 
     private Path resolveTargetExecutable(Path explicitTarget) {
@@ -189,7 +464,7 @@ public class AgentSelfUpdater {
         Optional<String> cmd = ProcessHandle.current().info().command();
         if (cmd.isPresent()) {
             Path p = Path.of(cmd.get());
-            String name = p.getFileName().toString().toLowerCase();
+            String name = p.getFileName().toString().toLowerCase(Locale.ROOT);
             if (!name.equals("java.exe") && !name.equals("javaw.exe") && !name.equals("java")) {
                 return p.toAbsolutePath().normalize();
             }
@@ -198,50 +473,149 @@ public class AgentSelfUpdater {
         return Files.isRegularFile(defaultExe) ? defaultExe.toAbsolutePath().normalize() : null;
     }
 
-    private void downloadFile(String url, Path destination) throws SelfUpdateException {
+    private void downloadFile(URI initialUri, Path destination) throws SelfUpdateException {
         try {
             Files.createDirectories(destination.getParent());
             HttpClient client = HttpClient.newBuilder()
-                    .followRedirects(HttpClient.Redirect.NORMAL)
+                    .followRedirects(HttpClient.Redirect.NEVER)
                     .connectTimeout(Duration.ofSeconds(30))
                     .build();
 
-            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(URI.create(url))
-                    .timeout(Duration.ofSeconds(180))
-                    .GET();
+            URI currentUri = initialUri;
+            for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+                HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(currentUri)
+                        .timeout(Duration.ofSeconds(180))
+                        .GET();
 
-            attachAuthHeaderIfMatching(url, reqBuilder);
+                // Só envia Authorization se o URI atual pertencer à mesma origem configurada
+                // (nunca propaga credenciais em redirect para host externo)
+                if (hop == 0 || sameOrigin(initialUri, currentUri)) {
+                    attachAuthHeaderIfMatching(currentUri, reqBuilder);
+                }
 
-            HttpResponse<Path> resp = client.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofFile(destination));
-            if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-                Files.deleteIfExists(destination);
-                throw new SelfUpdateException("Download retornou HTTP " + resp.statusCode() + " para " + url, null);
-            }
-            if (Files.size(destination) == 0) {
-                Files.deleteIfExists(destination);
-                throw new SelfUpdateException("Arquivo baixado está vazio: " + url, null);
+                HttpResponse<Path> resp = client.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofFile(destination));
+                int status = resp.statusCode();
+
+                if (isRedirectStatus(status)) {
+                    Files.deleteIfExists(destination);
+                    if (hop == MAX_REDIRECTS) {
+                        throw new SelfUpdateException("Número máximo de redirecionamentos excedido para " + initialUri, null);
+                    }
+                    String location = resp.headers().firstValue("Location")
+                            .orElseThrow(() -> new SelfUpdateException("HTTP " + status + " sem cabeçalho Location", null));
+                    URI nextUri = parseHttpUri(currentUri.resolve(location).toString());
+                    if ("https".equalsIgnoreCase(initialUri.getScheme()) && !"https".equalsIgnoreCase(nextUri.getScheme())) {
+                        throw new SelfUpdateException("Redirecionamento inseguro de HTTPS para HTTP bloqueado: " + nextUri, null);
+                    }
+                    currentUri = nextUri;
+                    continue;
+                }
+
+                if (status < 200 || status >= 300) {
+                    Files.deleteIfExists(destination);
+                    throw new SelfUpdateException("Download retornou HTTP " + status + " para " + currentUri, null);
+                }
+                if (Files.size(destination) == 0) {
+                    Files.deleteIfExists(destination);
+                    throw new SelfUpdateException("Arquivo baixado está vazio: " + currentUri, null);
+                }
+                return;
             }
         } catch (SelfUpdateException e) {
             throw e;
         } catch (Exception e) {
-            throw new SelfUpdateException("Falha ao baixar " + url + ": " + e.getMessage(), e);
+            throw new SelfUpdateException("Falha ao baixar " + initialUri + ": " + e.getMessage(), e);
         }
     }
 
-    private void attachAuthHeaderIfMatching(String url, HttpRequest.Builder reqBuilder) {
+    private static boolean isRedirectStatus(int status) {
+        return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+    }
+
+    private static URI parseHttpUri(String rawUrl) throws SelfUpdateException {
+        if (rawUrl == null || rawUrl.isBlank()) {
+            throw new SelfUpdateException("URL de download vazia", null);
+        }
+        try {
+            URI uri = URI.create(rawUrl.trim());
+            String scheme = uri.getScheme();
+            if (scheme == null || (!scheme.equalsIgnoreCase("http") && !scheme.equalsIgnoreCase("https"))) {
+                throw new SelfUpdateException("Esquema de URL não suportado (use http ou https): " + rawUrl, null);
+            }
+            if (uri.getHost() == null || uri.getHost().isBlank()) {
+                throw new SelfUpdateException("Host inválido na URL: " + rawUrl, null);
+            }
+            return uri;
+        } catch (IllegalArgumentException e) {
+            throw new SelfUpdateException("URL inválida: " + rawUrl, e);
+        }
+    }
+
+    void attachAuthHeaderIfMatching(URI targetUri, HttpRequest.Builder reqBuilder) {
         String repo = repositoryUrl != null ? repositoryUrl.orElse("") : "";
         String repoUser = repositoryUsername != null ? repositoryUsername.orElse("") : "";
         String repoPass = repositoryPassword != null ? repositoryPassword.orElse("") : "";
-        if (!repo.isBlank() && url.startsWith(repo) && !repoUser.isBlank() && !repoPass.isBlank()) {
+        if (!repo.isBlank() && !repoUser.isBlank() && !repoPass.isBlank() && matchesConfiguredBaseUri(targetUri, repo)) {
             String basic = Base64.getEncoder()
                     .encodeToString((repoUser + ":" + repoPass).getBytes(StandardCharsets.UTF_8));
             reqBuilder.header("Authorization", "Basic " + basic);
             return;
         }
         String token = jwtToken != null ? jwtToken.orElse("") : "";
-        if (centralUrl != null && !centralUrl.isBlank() && url.startsWith(centralUrl) && !token.isBlank()) {
+        if (centralUrl != null && !centralUrl.isBlank() && !token.isBlank() && matchesConfiguredBaseUri(targetUri, centralUrl)) {
             reqBuilder.header("Authorization", "Bearer " + token);
         }
+    }
+
+    private boolean isTrustedUpdateUri(URI targetUri) {
+        String repo = repositoryUrl != null ? repositoryUrl.orElse("") : "";
+        if (!repo.isBlank() && matchesConfiguredBaseUri(targetUri, repo)) {
+            return true;
+        }
+        return centralUrl != null && !centralUrl.isBlank() && matchesConfiguredBaseUri(targetUri, centralUrl);
+    }
+
+    static boolean matchesConfiguredBaseUri(URI targetUri, String configuredBase) {
+        if (targetUri == null || configuredBase == null || configuredBase.isBlank()) return false;
+        final URI baseUri;
+        try {
+            baseUri = URI.create(configuredBase.trim());
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        if (!sameOrigin(targetUri, baseUri)) {
+            return false;
+        }
+        String basePath = normalizePath(baseUri.getPath());
+        if (basePath.isEmpty() || "/".equals(basePath)) {
+            return true;
+        }
+        String targetPath = normalizePath(targetUri.getPath());
+        return targetPath.equals(basePath) || targetPath.startsWith(basePath + "/");
+    }
+
+    static boolean sameOrigin(URI a, URI b) {
+        if (a == null || b == null) return false;
+        if (a.getScheme() == null || b.getScheme() == null) return false;
+        if (a.getHost() == null || b.getHost() == null) return false;
+        return a.getScheme().equalsIgnoreCase(b.getScheme())
+                && a.getHost().equalsIgnoreCase(b.getHost())
+                && effectivePort(a) == effectivePort(b);
+    }
+
+    private static int effectivePort(URI uri) {
+        if (uri.getPort() != -1) return uri.getPort();
+        if ("https".equalsIgnoreCase(uri.getScheme())) return 443;
+        if ("http".equalsIgnoreCase(uri.getScheme())) return 80;
+        return -1;
+    }
+
+    private static String normalizePath(String path) {
+        if (path == null || path.isEmpty()) return "";
+        if (path.length() > 1 && path.endsWith("/")) {
+            return path.substring(0, path.length() - 1);
+        }
+        return path;
     }
 
     static void verifySha256(Path file, String expectedHex) throws SelfUpdateException {
@@ -384,11 +758,29 @@ public class AgentSelfUpdater {
 
     private boolean isWindows() {
         if (useWindowsOverride) return windowsOverride;
-        return System.getProperty("os.name", "").toLowerCase().contains("win");
+        return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
     }
 
     private static String psEscape(String value) {
         return value.replace("'", "''");
+    }
+
+    private static int parseIntSafe(String raw, int fallback) {
+        if (raw == null) return fallback;
+        try {
+            return Integer.parseInt(raw.trim());
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    private static long parseLongSafe(String raw, long fallback) {
+        if (raw == null) return fallback;
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
     }
 
     public static class SelfUpdateException extends Exception {

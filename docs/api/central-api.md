@@ -42,7 +42,7 @@ Retorna o estado desejado para esta instalação.
 | `wildflyVersion` | string\|null | Versão desejada do WildFly provisionado. `null` = servidor central não gerencia o WildFly desta instalação |
 | `agentVersion` | string\|null | Versão desejada do próprio `wonderagent.exe`. Opcional (`null` desativa auto-update neste ciclo) |
 | `agentUrl` | string\|null | URL de download do novo `wonderagent.exe` para auto-update |
-| `agentSha256` | string\|null | Checksum SHA-256 esperado do novo `wonderagent.exe` (opcional, recomendado) |
+| `agentSha256` | string\|null | Checksum SHA-256 (64 hex) do novo `wonderagent.exe` (**obrigatório** quando `agentVersion`/`agentUrl` são enviados) |
 | `deployConfig` | object | Parâmetros de deploy e health check |
 
 **Erros:**

@@ -12,6 +12,7 @@ import br.com.wonder.agent.model.driver.RuntimeDriver;
 import br.com.wonder.agent.model.state.RuntimeState;
 import io.quarkus.arc.Unremovable;
 import io.quarkus.picocli.runtime.annotations.TopCommand;
+import io.quarkus.runtime.annotations.RegisterForReflection;
 import jakarta.enterprise.context.Dependent;
 import jakarta.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
@@ -25,6 +26,7 @@ import java.io.InputStreamReader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Optional;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 
 /**
@@ -39,7 +41,7 @@ import java.util.concurrent.CountDownLatch;
 @Command(
     name = "wonderagent",
     mixinStandardHelpOptions = true,
-    version = "${agent.version}",
+    versionProvider = WonderAgentCommand.ConfigVersionProvider.class,
     description = "WonderAgent — agente pull de deploy on-premises",
     subcommands = {
         WonderAgentCommand.StatusCommand.class,
@@ -101,6 +103,19 @@ public class WonderAgentCommand implements Runnable {
             }
         }
         System.out.println("[trace] Nível de log alterado para TRACE");
+    }
+
+    @Unremovable
+    @Dependent
+    @RegisterForReflection
+    public static class ConfigVersionProvider implements IVersionProvider {
+        @Override
+        public String[] getVersion() {
+            String version = ConfigProvider.getConfig()
+                    .getOptionalValue("agent.version", String.class)
+                    .orElse("1.0.0-SNAPSHOT");
+            return new String[]{version};
+        }
     }
 
     @Unremovable
@@ -167,7 +182,7 @@ public class WonderAgentCommand implements Runnable {
     @Dependent
     @Command(name = "deploy", mixinStandardHelpOptions = true,
              description = "Faz deploy do artefato já baixado pelo comando download")
-    static class DeployCommand implements Runnable {
+    static class DeployCommand implements Callable<Integer> {
         @Inject AgentOrchestrator orchestrator;
         @Option(names = "--trace", description = "Ativa log no nível TRACE para diagnóstico detalhado",
                 hidden = true) boolean trace;
@@ -179,18 +194,18 @@ public class WonderAgentCommand implements Runnable {
         String artifactName;
 
         @Override
-        public void run() {
+        public Integer call() {
             Path warFile;
             try {
                 warFile = findWarInTempDir();
             } catch (IOException e) {
                 System.err.println("ERRO ao acessar diretório de downloads: " + e.getMessage());
-                return;
+                return ExitCode.SOFTWARE;
             }
 
             if (warFile == null) {
                 System.err.println("Nenhum artefato encontrado em " + tempDir + " — execute 'wonderagent download' primeiro.");
-                return;
+                return ExitCode.SOFTWARE;
             }
 
             // Extrai a versão do nome do arquivo: wnfe-war-2.5.0.war → 2.5.0
@@ -202,6 +217,7 @@ public class WonderAgentCommand implements Runnable {
                     warFile
             );
             orchestrator.deployArtifact(artifact, System.out::println);
+            return ExitCode.OK;
         }
 
         private Path findWarInTempDir() throws IOException {
@@ -230,7 +246,7 @@ public class WonderAgentCommand implements Runnable {
     @Dependent
     @Command(name = "init", mixinStandardHelpOptions = true,
              description = "Assistente de configuração inicial: gera application.yaml e .env (interativo ou --non-interactive)")
-    static class InitCommand implements Runnable {
+    static class InitCommand implements Callable<Integer> {
 
         @Inject AgentConfigInitializer initializer;
 
@@ -307,7 +323,7 @@ public class WonderAgentCommand implements Runnable {
         boolean selfUpdateEnabled;
 
         @Override
-        public void run() {
+        public Integer call() {
             try {
                 // Aceita segredos via variável de ambiente para evitar exposição na linha de comando
                 String resolvedJwt = firstNonBlank(jwtToken, System.getenv("INIT_JWT_TOKEN"), System.getenv("AGENT_JWT_TOKEN"));
@@ -362,9 +378,11 @@ public class WonderAgentCommand implements Runnable {
                 System.out.println("Configuração criada com sucesso:");
                 System.out.println("  application.yaml: " + result.yamlPath());
                 System.out.println("  .env:             " + result.envPath());
+                return ExitCode.OK;
             } catch (Exception e) {
                 System.err.println("ERRO ao gerar configuração: " + e.getMessage());
                 log.error("Falha no comando init", e);
+                return ExitCode.SOFTWARE;
             }
         }
 
@@ -389,7 +407,7 @@ public class WonderAgentCommand implements Runnable {
     @Dependent
     @Command(name = "install", mixinStandardHelpOptions = true,
              description = "Registra WonderAgent (e opcionalmente WildFly) como serviço Windows via WinSW")
-    static class InstallCommand implements Runnable {
+    static class InstallCommand implements Callable<Integer> {
 
         @Inject WinSwServiceManager serviceManager;
 
@@ -417,7 +435,7 @@ public class WonderAgentCommand implements Runnable {
         boolean startAfterInstall;
 
         @Override
-        public void run() {
+        public Integer call() {
             try {
                 Path exe = Path.of(exePath);
                 Path dir = (workDir != null && !workDir.isBlank())
@@ -428,7 +446,7 @@ public class WonderAgentCommand implements Runnable {
                 if (winsw.isEmpty()) {
                     System.err.println("ERRO: winsw.exe não encontrado em " + dir + " nem no PATH.");
                     System.err.println("Copie WinSW-x64.exe como winsw.exe para " + dir + " ou informe --winsw <caminho>.");
-                    return;
+                    return ExitCode.SOFTWARE;
                 }
 
                 log.info("Instalando serviço Windows WonderAgent via WinSW: exe={} winsw={}", exe, winsw.get());
@@ -446,9 +464,11 @@ public class WonderAgentCommand implements Runnable {
                 if (!startAfterInstall) {
                     System.out.println("Para iniciar: sc start WonderAgent");
                 }
+                return ExitCode.OK;
             } catch (Exception e) {
                 System.err.println("Falha ao instalar serviço: " + e.getMessage());
                 log.error("Falha ao instalar serviço Windows via WinSW", e);
+                return ExitCode.SOFTWARE;
             }
         }
     }
@@ -457,7 +477,7 @@ public class WonderAgentCommand implements Runnable {
     @Dependent
     @Command(name = "uninstall", mixinStandardHelpOptions = true,
              description = "Remove o serviço Windows WonderAgent (e opcionalmente WildFly)")
-    static class UninstallCommand implements Runnable {
+    static class UninstallCommand implements Callable<Integer> {
 
         @Inject WinSwServiceManager serviceManager;
 
@@ -473,7 +493,7 @@ public class WonderAgentCommand implements Runnable {
         String wildflyServiceName = "WildFly";
 
         @Override
-        public void run() {
+        public Integer call() {
             try {
                 Path dir = Path.of(workDir);
                 log.info("Removendo serviço Windows WonderAgent via WinSW (dir={})", dir);
@@ -484,9 +504,11 @@ public class WonderAgentCommand implements Runnable {
                     serviceManager.uninstallWildflyService(dir, wildflyServiceName);
                     System.out.println("Serviço " + wildflyServiceName + " removido com sucesso.");
                 }
+                return ExitCode.OK;
             } catch (Exception e) {
                 System.err.println("Falha ao remover serviço: " + e.getMessage());
                 log.error("Falha ao remover serviço Windows", e);
+                return ExitCode.SOFTWARE;
             }
         }
     }
@@ -495,7 +517,7 @@ public class WonderAgentCommand implements Runnable {
     @Dependent
     @Command(name = "ui", mixinStandardHelpOptions = true,
              description = "Inicia o painel web local (127.0.0.1) em modo interativo para diagnóstico e ações rápidas")
-    static class UiCommand implements Runnable {
+    static class UiCommand implements Callable<Integer> {
 
         @Inject LocalWebUiServer webUiServer;
 
@@ -506,10 +528,10 @@ public class WonderAgentCommand implements Runnable {
         boolean openBrowser;
 
         @Override
-        public void run() {
+        public Integer call() {
             if (!webUiServer.start(port)) {
                 System.err.println("ERRO: não foi possível iniciar painel web na porta " + port);
-                return;
+                return ExitCode.SOFTWARE;
             }
             String url = "http://127.0.0.1:" + webUiServer.getActivePort();
             System.out.println("Painel local disponível em: " + url);
@@ -527,6 +549,7 @@ public class WonderAgentCommand implements Runnable {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
+            return ExitCode.OK;
         }
 
         private static void tryOpenBrowser(String url) {
@@ -547,7 +570,7 @@ public class WonderAgentCommand implements Runnable {
     @Dependent
     @Command(name = "self-update", mixinStandardHelpOptions = true,
              description = "Baixa nova versão do wonderagent.exe e aplica atualização com rollback automático (Windows)")
-    static class SelfUpdateCommand implements Runnable {
+    static class SelfUpdateCommand implements Callable<Integer> {
 
         @Inject AgentSelfUpdater selfUpdater;
 
@@ -564,16 +587,18 @@ public class WonderAgentCommand implements Runnable {
         String targetExe;
 
         @Override
-        public void run() {
+        public Integer call() {
             try {
                 Path target = (targetExe != null && !targetExe.isBlank()) ? Path.of(targetExe) : null;
                 boolean triggered = selfUpdater.applyUpdate(version, url, sha256, target, System.out::println);
                 if (triggered) {
                     System.out.println("Atualização agendada. Acompanhe o andamento em logs/self-update.log.");
                 }
+                return ExitCode.OK;
             } catch (AgentSelfUpdater.SelfUpdateException e) {
                 System.err.println("ERRO no self-update: " + e.getMessage());
                 log.error("Falha no self-update", e);
+                return ExitCode.SOFTWARE;
             }
         }
     }
@@ -597,7 +622,7 @@ public class WonderAgentCommand implements Runnable {
     @Dependent
     @Command(name = "download-server", mixinStandardHelpOptions = true,
              description = "Baixa o ZIP do WildFly para o cache local (sem instalar). Usa zsync delta se já houver versão em cache.")
-    static class DownloadServerCommand implements Runnable {
+    static class DownloadServerCommand implements Callable<Integer> {
         @Inject WildflyProvisioner provisioner;
 
         @Option(names = "--version",
@@ -605,16 +630,18 @@ public class WonderAgentCommand implements Runnable {
         String version;
 
         @Override
-        public void run() {
+        public Integer call() {
             try {
                 if (version != null) {
                     provisioner.downloadOnly(version, System.out::println);
                 } else {
                     provisioner.downloadOnly(System.out::println);
                 }
+                return ExitCode.OK;
             } catch (WildflyProvisioner.ProvisioningException e) {
                 System.err.println("ERRO: " + e.getMessage());
                 log.error("Falha no download-server", e);
+                return ExitCode.SOFTWARE;
             }
         }
     }
@@ -623,7 +650,7 @@ public class WonderAgentCommand implements Runnable {
     @Dependent
     @Command(name = "apply-server", mixinStandardHelpOptions = true,
              description = "Extrai e instala o ZIP do WildFly já presente no cache local. Execute download-server antes.")
-    static class ApplyServerCommand implements Runnable {
+    static class ApplyServerCommand implements Callable<Integer> {
         @Inject WildflyProvisioner provisioner;
 
         @Option(names = "--version",
@@ -631,12 +658,14 @@ public class WonderAgentCommand implements Runnable {
         String version;
 
         @Override
-        public void run() {
+        public Integer call() {
             try {
                 provisioner.applyFromCache(version, System.out::println);
+                return ExitCode.OK;
             } catch (WildflyProvisioner.ProvisioningException e) {
                 System.err.println("ERRO: " + e.getMessage());
                 log.error("Falha no apply-server", e);
+                return ExitCode.SOFTWARE;
             }
         }
     }
@@ -645,7 +674,7 @@ public class WonderAgentCommand implements Runnable {
     @Dependent
     @Command(name = "provisionar", mixinStandardHelpOptions = true,
              description = "Baixa e instala o WildFly (download-server + apply-server). Se já estiver na versão correta, não faz nada.")
-    static class ProvisionarCommand implements Runnable {
+    static class ProvisionarCommand implements Callable<Integer> {
         @Inject WildflyProvisioner provisioner;
 
         @Option(names = "--version",
@@ -653,16 +682,18 @@ public class WonderAgentCommand implements Runnable {
         String version;
 
         @Override
-        public void run() {
+        public Integer call() {
             try {
                 if (version != null) {
                     provisioner.ensureVersion(version, System.out::println);
                 } else {
                     provisioner.ensureLatestVersion(System.out::println);
                 }
+                return ExitCode.OK;
             } catch (WildflyProvisioner.ProvisioningException e) {
                 System.err.println("ERRO: " + e.getMessage());
                 log.error("Falha no provision", e);
+                return ExitCode.SOFTWARE;
             }
         }
     }
@@ -671,24 +702,25 @@ public class WonderAgentCommand implements Runnable {
     @Dependent
     @Command(name = "stop-wildfly", mixinStandardHelpOptions = true,
              description = "Para o WildFly graciosamente. Se não parar no timeout, força encerramento via forceKill.")
-    static class StopWildflyCommand implements Runnable {
+    static class StopWildflyCommand implements Callable<Integer> {
         @Inject RuntimeDriver driver;
 
         @Override
-        public void run() {
+        public Integer call() {
             System.out.println("Parando WildFly...");
             boolean stopped = driver.stop();
             if (stopped) {
                 System.out.println("WildFly parado com sucesso.");
-            } else {
-                System.out.println("stop() expirou — tentando forceKill...");
-                boolean killed = driver.forceKill();
-                if (killed) {
-                    System.out.println("WildFly encerrado forçadamente.");
-                } else {
-                    System.err.println("AVISO: WildFly pode ainda estar rodando — verifique manualmente.");
-                }
+                return ExitCode.OK;
             }
+            System.out.println("stop() expirou — tentando forceKill...");
+            boolean killed = driver.forceKill();
+            if (killed) {
+                System.out.println("WildFly encerrado forçadamente.");
+                return ExitCode.OK;
+            }
+            System.err.println("AVISO: WildFly pode ainda estar rodando — verifique manualmente.");
+            return ExitCode.SOFTWARE;
         }
     }
 
@@ -696,18 +728,19 @@ public class WonderAgentCommand implements Runnable {
     @Dependent
     @Command(name = "start-wildfly", mixinStandardHelpOptions = true,
              description = "Inicia o WildFly e aguarda confirmar RUNNING dentro do timeout configurado.")
-    static class StartWildflyCommand implements Runnable {
+    static class StartWildflyCommand implements Callable<Integer> {
         @Inject RuntimeDriver driver;
 
         @Override
-        public void run() {
+        public Integer call() {
             System.out.println("Iniciando WildFly...");
             boolean started = driver.start();
             if (started) {
                 System.out.println("WildFly iniciado com sucesso.");
-            } else {
-                System.err.println("ERRO: WildFly não confirmou RUNNING dentro do timeout — verifique os logs.");
+                return ExitCode.OK;
             }
+            System.err.println("ERRO: WildFly não confirmou RUNNING dentro do timeout — verifique os logs.");
+            return ExitCode.SOFTWARE;
         }
     }
 

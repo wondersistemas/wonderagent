@@ -108,10 +108,19 @@ public class AgentOrchestrator {
 
     /**
      * Executa um ciclo imediato. {@code progress} recebe mensagens de andamento
-     * para exibição no console (ex: CLI check).
+     * para exibição no console (ex: CLI check) ou no painel web local.
      */
     public void pollNow(Consumer<String> progress) {
-        running.set(true);
+        if (shuttingDown.get()) {
+            log.debug("Shutdown em curso — pollNow ignorado");
+            progress.accept("Encerramento em curso — ciclo cancelado.");
+            return;
+        }
+        if (!running.compareAndSet(false, true)) {
+            log.info("Ciclo de poll já em execução — solicitação manual ignorada (clientId={})", clientId);
+            progress.accept("Já existe um ciclo de verificação/deploy em andamento.");
+            return;
+        }
         try {
             doPoll(progress);
         } finally {

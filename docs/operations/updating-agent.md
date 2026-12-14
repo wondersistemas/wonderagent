@@ -4,11 +4,11 @@ O WonderAgent suporta **auto-update automático no Windows** (controlado por `ag
 
 ## Auto-update automático (recomendado)
 
-Quando o servidor central retorna `agentVersion` (diferente de `agent.version`) e `agentUrl` no endpoint `GET /api/v1/agents/{clientId}/desired-state` (opcionalmente com `agentSha256`):
+Quando o servidor central retorna `agentVersion` (diferente de `agent.version`), `agentUrl` e `agentSha256` (obrigatório no fluxo automático) no endpoint `GET /api/v1/agents/{clientId}/desired-state`:
 
-1. O agente baixa o novo `.exe` para `downloads\wonderagent-<versao>.exe`.
-2. Valida o SHA-256 (se informado).
-3. Gera e dispara `downloads\apply-agent-update.ps1` em processo desacoplado:
+1. O agente baixa o novo `.exe` para `downloads\wonderagent-<versao>.exe` (sem propagar credenciais em redirecionamentos entre domínios).
+2. Valida o SHA-256 e confere via `--version` se o binário empacota a versão esperada (com backoff automático para evitar loops de reinício).
+3. Gera e dispara `downloads\apply-agent-update.ps1` fora da árvore/Job Object do serviço Windows (via WMI `Win32_Process.Create`):
    - Para o serviço `WonderAgent` (via WinSW ou `sc stop`).
    - Cria backup `wonderagent.exe.bak`.
    - Substitui `wonderagent.exe` (com até 10 tentativas caso o Windows retenha lock temporário).

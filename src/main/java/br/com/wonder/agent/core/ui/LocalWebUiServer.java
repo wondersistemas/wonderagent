@@ -16,25 +16,35 @@ import jakarta.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.Deque;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -46,10 +56,17 @@ import java.util.concurrent.atomic.AtomicBoolean;
 @ApplicationScoped
 public class LocalWebUiServer {
 
+    static final String CSRF_HEADER = "X-Wonder-Token";
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final DateTimeFormatter TS_FMT =
             DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault());
     private static final int MAX_ACTIVITY_LINES = 80;
+    private static final long STATUS_CACHE_TTL_MS = 5_000L;
+    private static final long INITIAL_STATUS_WAIT_MS = 2_000L;
+    private static final int TAIL_CHUNK_SIZE = 8192;
+    private static final int MAX_TAIL_BYTES = 2 * 1024 * 1024; // limite de 2 MB lidos do fim do arquivo
+
+    private record StatusSnapshot(Map<String, Object> payload, long fetchedAtMs) {}
 
     @Inject AgentOrchestrator orchestrator;
     @Inject RuntimeDriver driver;
@@ -86,7 +103,13 @@ public class LocalWebUiServer {
     private volatile HttpServer server;
     private volatile ExecutorService httpExecutor;
     private volatile ExecutorService actionExecutor;
+    private volatile ExecutorService statusExecutor;
     private volatile int activePort = -1;
+    private volatile String csrfToken;
+
+    private volatile StatusSnapshot cachedStatus;
+    private final Object statusLock = new Object();
+    private CompletableFuture<StatusSnapshot> inFlightStatus;
 
     private final AtomicBoolean actionBusy = new AtomicBoolean(false);
     private volatile String currentAction = null;
@@ -109,6 +132,11 @@ public class LocalWebUiServer {
     public synchronized boolean start(int port) {
         if (server != null) return true;
         try {
+            byte[] tokenBytes = new byte[32];
+            new SecureRandom().nextBytes(tokenBytes);
+            this.csrfToken = HexFormat.of().formatHex(tokenBytes);
+            this.cachedStatus = null;
+
             InetSocketAddress addr = new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port);
             HttpServer http = HttpServer.create(addr, 16);
             httpExecutor = Executors.newFixedThreadPool(4, r -> {
@@ -118,6 +146,11 @@ public class LocalWebUiServer {
             });
             actionExecutor = Executors.newSingleThreadExecutor(r -> {
                 Thread t = new Thread(r, "wonderagent-ui-action");
+                t.setDaemon(true);
+                return t;
+            });
+            statusExecutor = Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "wonderagent-ui-status");
                 t.setDaemon(true);
                 return t;
             });
@@ -168,6 +201,10 @@ public class LocalWebUiServer {
         return activePort;
     }
 
+    String getCsrfToken() {
+        return csrfToken;
+    }
+
     void onShutdown(@Observes ShutdownEvent event) {
         stop();
     }
@@ -186,9 +223,15 @@ public class LocalWebUiServer {
             actionExecutor.shutdownNow();
             actionExecutor = null;
         }
+        if (statusExecutor != null) {
+            statusExecutor.shutdownNow();
+            statusExecutor = null;
+        }
+        cachedStatus = null;
     }
 
     private void handleIndex(HttpExchange ex) throws IOException {
+        if (!requireValidHost(ex, false)) return;
         if (!"GET".equalsIgnoreCase(ex.getRequestMethod())) {
             sendText(ex, 405, "text/plain", "Method Not Allowed");
             return;
@@ -197,14 +240,79 @@ public class LocalWebUiServer {
             sendText(ex, 404, "text/plain", "Not Found");
             return;
         }
-        sendText(ex, 200, "text/html; charset=utf-8", DASHBOARD_HTML);
+        String html = DASHBOARD_HTML.replace("__CSRF_TOKEN__", csrfToken != null ? csrfToken : "");
+        sendText(ex, 200, "text/html; charset=utf-8", html);
     }
 
     private void handleStatus(HttpExchange ex) throws IOException {
+        if (!requireValidHost(ex, true)) return;
         if (!"GET".equalsIgnoreCase(ex.getRequestMethod())) {
             sendJson(ex, 405, Map.of("error", "Method Not Allowed"));
             return;
         }
+
+        Map<String, Object> basePayload = resolveStatusSnapshotNonBlocking();
+        Map<String, Object> payload = new LinkedHashMap<>(basePayload);
+        payload.put("busy", actionBusy.get());
+        payload.put("currentAction", currentAction);
+
+        sendJson(ex, 200, payload);
+    }
+
+    /**
+     * Retorna snapshot de status sem bloquear o pool HTTP quando healthCheck/Oracle estiverem lentos.
+     * Mantém no máximo 1 coleta simultânea em background e reaproveita cache por {@link #STATUS_CACHE_TTL_MS}.
+     */
+    private Map<String, Object> resolveStatusSnapshotNonBlocking() {
+        long now = System.currentTimeMillis();
+        StatusSnapshot snapshot = cachedStatus;
+        if (snapshot != null) {
+            if (now - snapshot.fetchedAtMs() >= STATUS_CACHE_TTL_MS) {
+                triggerAsyncStatusRefresh();
+            }
+            return snapshot.payload();
+        }
+
+        CompletableFuture<StatusSnapshot> future = triggerAsyncStatusRefresh();
+        if (future != null) {
+            try {
+                return future.get(INITIAL_STATUS_WAIT_MS, TimeUnit.MILLISECONDS).payload();
+            } catch (TimeoutException e) {
+                return buildPendingStatusPayload();
+            } catch (Exception e) {
+                log.debug("Falha ao coletar snapshot inicial de status: {}", e.getMessage());
+                return buildPendingStatusPayload();
+            }
+        }
+        return buildPendingStatusPayload();
+    }
+
+    private CompletableFuture<StatusSnapshot> triggerAsyncStatusRefresh() {
+        ExecutorService exec = statusExecutor;
+        if (exec == null || exec.isShutdown()) {
+            return null;
+        }
+        synchronized (statusLock) {
+            if (inFlightStatus != null && !inFlightStatus.isDone()) {
+                return inFlightStatus;
+            }
+            CompletableFuture<StatusSnapshot> cf = CompletableFuture.supplyAsync(this::collectStatusSnapshot, exec);
+            cf.whenComplete((res, err) -> {
+                if (res != null) {
+                    cachedStatus = res;
+                }
+                synchronized (statusLock) {
+                    if (inFlightStatus == cf) {
+                        inFlightStatus = null;
+                    }
+                }
+            });
+            inFlightStatus = cf;
+            return cf;
+        }
+    }
+
+    private StatusSnapshot collectStatusSnapshot() {
         RuntimeState state = driver.detectState();
         String installedVersion = driver.getInstalledVersion();
         HealthStatus health = driver.healthCheck();
@@ -220,19 +328,35 @@ public class LocalWebUiServer {
         payload.put("agentHome", agentHome);
         payload.put("wildflyHome", wildflyHome);
         payload.put("serviceMode", serviceMode);
-        payload.put("runtimeState", state.name());
+        payload.put("runtimeState", state != null ? state.name() : RuntimeState.UNKNOWN.name());
         payload.put("installedVersion", installedVersion);
-        payload.put("healthy", health.healthy());
-        payload.put("healthDetails", health.details());
+        payload.put("healthy", health != null && health.healthy());
+        payload.put("healthDetails", health != null ? health.details() : "Indisponível");
         payload.put("dbVersion", dbVersion.orElse(null));
-        payload.put("busy", actionBusy.get());
-        payload.put("currentAction", currentAction);
         payload.put("timestamp", Instant.now().toString());
+        return new StatusSnapshot(Collections.unmodifiableMap(payload), System.currentTimeMillis());
+    }
 
-        sendJson(ex, 200, payload);
+    private Map<String, Object> buildPendingStatusPayload() {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("clientId", clientId);
+        payload.put("agentVersion", agentVersion);
+        payload.put("centralUrl", centralUrl);
+        payload.put("pollInterval", pollInterval);
+        payload.put("agentHome", agentHome);
+        payload.put("wildflyHome", wildflyHome);
+        payload.put("serviceMode", serviceMode);
+        payload.put("runtimeState", "CHECKING");
+        payload.put("installedVersion", null);
+        payload.put("healthy", false);
+        payload.put("healthDetails", "Coletando status em segundo plano...");
+        payload.put("dbVersion", null);
+        payload.put("timestamp", Instant.now().toString());
+        return payload;
     }
 
     private void handleLogs(HttpExchange ex) throws IOException {
+        if (!requireValidHost(ex, true)) return;
         if (!"GET".equalsIgnoreCase(ex.getRequestMethod())) {
             sendJson(ex, 405, Map.of("error", "Method Not Allowed"));
             return;
@@ -248,6 +372,7 @@ public class LocalWebUiServer {
     }
 
     private void handleActivity(HttpExchange ex) throws IOException {
+        if (!requireValidHost(ex, true)) return;
         if (!"GET".equalsIgnoreCase(ex.getRequestMethod())) {
             sendJson(ex, 405, Map.of("error", "Method Not Allowed"));
             return;
@@ -264,12 +389,17 @@ public class LocalWebUiServer {
     }
 
     private void handleAction(HttpExchange ex, String label, Runnable task) throws IOException {
+        if (!requireValidHost(ex, true)) return;
         if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
             sendJson(ex, 405, Map.of("error", "Method Not Allowed"));
             return;
         }
         if (!isLocalOrigin(ex)) {
             sendJson(ex, 403, Map.of("error", "Forbidden origin"));
+            return;
+        }
+        if (!hasValidCsrfToken(ex)) {
+            sendJson(ex, 403, Map.of("error", "Invalid or missing CSRF token"));
             return;
         }
         if (!actionBusy.compareAndSet(false, true)) {
@@ -288,16 +418,49 @@ public class LocalWebUiServer {
             } finally {
                 currentAction = null;
                 actionBusy.set(false);
+                triggerAsyncStatusRefresh();
             }
         });
         sendJson(ex, 202, Map.of("status", "accepted", "action", label));
     }
 
+    private boolean requireValidHost(HttpExchange ex, boolean jsonResponse) throws IOException {
+        if (isValidHost(ex)) {
+            return true;
+        }
+        if (jsonResponse) {
+            sendJson(ex, 403, Map.of("error", "Forbidden host"));
+        } else {
+            sendText(ex, 403, "text/plain", "Forbidden host");
+        }
+        return false;
+    }
+
+    private boolean isValidHost(HttpExchange ex) {
+        String host = ex.getRequestHeaders().getFirst("Host");
+        if (host == null || host.isBlank()) return false;
+        String trimmed = host.trim();
+        return trimmed.equals("127.0.0.1:" + activePort)
+                || trimmed.equalsIgnoreCase("localhost:" + activePort);
+    }
+
     private boolean isLocalOrigin(HttpExchange ex) {
         String origin = ex.getRequestHeaders().getFirst("Origin");
-        if (origin == null || origin.isBlank()) return true;
-        return origin.equals("http://127.0.0.1:" + activePort)
-                || origin.equals("http://localhost:" + activePort);
+        if (origin == null || origin.isBlank()) return false;
+        String trimmed = origin.trim();
+        return trimmed.equals("http://127.0.0.1:" + activePort)
+                || trimmed.equalsIgnoreCase("http://localhost:" + activePort);
+    }
+
+    private boolean hasValidCsrfToken(HttpExchange ex) {
+        String expected = this.csrfToken;
+        String provided = ex.getRequestHeaders().getFirst(CSRF_HEADER);
+        if (expected == null || provided == null || provided.isBlank()) {
+            return false;
+        }
+        return MessageDigest.isEqual(
+                expected.getBytes(StandardCharsets.UTF_8),
+                provided.trim().getBytes(StandardCharsets.UTF_8));
     }
 
     private void appendActivity(String msg) {
@@ -310,12 +473,60 @@ public class LocalWebUiServer {
         }
     }
 
+    /**
+     * Lê apenas o final do arquivo de log em blocos reversos (limitado a {@link #MAX_TAIL_BYTES}),
+     * evitando carregar centenas de MB na memória quando {@code agent.log} cresce.
+     */
     static List<String> tailLines(Path file, int maxLines) {
-        if (file == null || !Files.isRegularFile(file)) return List.of();
-        try {
-            List<String> all = Files.readAllLines(file, StandardCharsets.UTF_8);
-            int from = Math.max(0, all.size() - maxLines);
-            return all.subList(from, all.size());
+        if (file == null || !Files.isRegularFile(file) || maxLines <= 0) return List.of();
+        try (RandomAccessFile raf = new RandomAccessFile(file.toFile(), "r")) {
+            long length = raf.length();
+            if (length == 0) return List.of();
+
+            List<byte[]> chunks = new ArrayList<>();
+            long pos = length;
+            int totalRead = 0;
+            int newlinesFound = 0;
+
+            while (pos > 0 && totalRead < MAX_TAIL_BYTES && newlinesFound <= maxLines) {
+                int toRead = (int) Math.min(TAIL_CHUNK_SIZE, Math.min(pos, MAX_TAIL_BYTES - totalRead));
+                pos -= toRead;
+                raf.seek(pos);
+                byte[] buf = new byte[toRead];
+                raf.readFully(buf);
+                chunks.add(buf);
+                totalRead += toRead;
+
+                for (int i = buf.length - 1; i >= 0; i--) {
+                    if (buf[i] == '\n') {
+                        newlinesFound++;
+                    }
+                }
+            }
+
+            ByteArrayOutputStream combined = new ByteArrayOutputStream(totalRead);
+            for (int i = chunks.size() - 1; i >= 0; i--) {
+                combined.write(chunks.get(i));
+            }
+
+            String text = combined.toString(StandardCharsets.UTF_8);
+            // Se não lemos desde o início do arquivo, descarta a primeira linha potencialmente truncada no meio
+            if (pos > 0) {
+                int firstNl = text.indexOf('\n');
+                if (firstNl >= 0 && firstNl + 1 < text.length()) {
+                    text = text.substring(firstNl + 1);
+                }
+            }
+            if (text.endsWith("\r\n")) {
+                text = text.substring(0, text.length() - 2);
+            } else if (text.endsWith("\n")) {
+                text = text.substring(0, text.length() - 1);
+            }
+            if (text.isEmpty()) return List.of();
+
+            String[] split = text.split("\\r?\\n", -1);
+            int from = Math.max(0, split.length - maxLines);
+            return Arrays.asList(split).subList(from, split.length);
         } catch (IOException e) {
             return List.of("Erro ao ler arquivo de log: " + e.getMessage());
         }
@@ -442,6 +653,7 @@ public class LocalWebUiServer {
                 </div>
               </main>
               <script>
+                const CSRF_TOKEN = '__CSRF_TOKEN__';
                 function setBadge(el, text, cls) { el.textContent = text; el.className = 'badge ' + cls; }
                 function setButtonsDisabled(disabled) {
                   ['btnPoll','btnProv','btnStart','btnStop'].forEach(id => document.getElementById(id).disabled = disabled);
@@ -462,7 +674,7 @@ public class LocalWebUiServer {
                   document.getElementById('cfgHome').textContent = d.agentHome;
                   document.getElementById('cfgWf').textContent = d.wildflyHome;
                   setBadge(document.getElementById('stateBadge'), d.runtimeState,
-                    d.runtimeState === 'RUNNING' ? 'ok' : (d.runtimeState === 'STOPPED' ? 'warn' : 'err'));
+                    d.runtimeState === 'RUNNING' ? 'ok' : ((d.runtimeState === 'STOPPED' || d.runtimeState === 'CHECKING') ? 'warn' : 'err'));
                   setBadge(document.getElementById('healthBadge'), d.healthy ? 'SAUDÁVEL' : 'SEM RESPOSTA', d.healthy ? 'ok' : 'err');
                   document.getElementById('busyLabel').textContent = d.busy ? ('Executando: ' + d.currentAction) : 'Pronto';
                   setButtonsDisabled(!!d.busy);
@@ -486,7 +698,10 @@ public class LocalWebUiServer {
                 }
                 async function runAction(url) {
                   setButtonsDisabled(true);
-                  const r = await fetch(url, { method: 'POST' });
+                  const r = await fetch(url, {
+                    method: 'POST',
+                    headers: { 'X-Wonder-Token': CSRF_TOKEN }
+                  });
                   if (!r.ok) {
                     const err = await r.json().catch(() => ({}));
                     alert(err.error || ('Falha HTTP ' + r.status));
