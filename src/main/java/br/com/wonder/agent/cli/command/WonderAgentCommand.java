@@ -174,14 +174,14 @@ public class WonderAgentCommand implements Runnable {
     @Dependent
     @Command(name = "verif_atualizacao", mixinStandardHelpOptions = true,
              description = "Executa um ciclo de poll único: verifica e aplica se necessário")
-    static class VerifAtualizacaoCommand implements Runnable {
+    static class VerifAtualizacaoCommand implements Callable<Integer> {
         @Inject AgentOrchestrator orchestrator;
         @Option(names = "--trace", description = "Ativa log no nível TRACE para diagnóstico detalhado",
                 hidden = true) boolean trace;
 
         @Override
-        public void run() {
-            orchestrator.pollNow(System.out::println);
+        public Integer call() {
+            return orchestrator.pollNow(System.out::println) ? ExitCode.OK : ExitCode.SOFTWARE;
         }
     }
 
@@ -238,7 +238,12 @@ public class WonderAgentCommand implements Runnable {
                     null,
                     warFile
             );
-            orchestrator.deployArtifact(artifact, System.out::println);
+            boolean ran = orchestrator.tryRunExclusive(() -> orchestrator.deployArtifact(artifact, System.out::println));
+            if (!ran) {
+                System.err.println("ERRO: outra operação do WonderAgent já está em andamento (lock "
+                        + AgentOrchestrator.ORCHESTRATOR_LOCK_FILE + " ocupado).");
+                return ExitCode.SOFTWARE;
+            }
             return ExitCode.OK;
         }
 
@@ -309,9 +314,8 @@ public class WonderAgentCommand implements Runnable {
         @Option(names = "--wildfly-home", description = "Caminho customizado do WildFly (padrão: {agent.home}/wildfly)")
         String wildflyHome;
 
-        @Option(names = "--service-mode", description = "Gerenciar WildFly como serviço Windows (true/false)",
-                defaultValue = "true")
-        boolean serviceMode;
+        @Option(names = "--service-mode", description = "Gerenciar WildFly como serviço Windows (true/false)")
+        Boolean serviceMode;
 
         @Option(names = "--wildfly-service-name", description = "Nome do serviço Windows do WildFly")
         String wildflyServiceName;
@@ -325,16 +329,14 @@ public class WonderAgentCommand implements Runnable {
         @Option(names = "--db-password", description = "Senha Oracle (ou variável INIT_DB_PASSWORD)")
         String dbPassword;
 
-        @Option(names = "--ui-enabled", description = "Habilitar painel web local em 127.0.0.1",
-                defaultValue = "true")
-        boolean uiEnabled;
+        @Option(names = "--ui-enabled", description = "Habilitar painel web local em 127.0.0.1 (true/false)")
+        Boolean uiEnabled;
 
         @Option(names = "--ui-port", description = "Porta do painel web local")
         Integer uiPort;
 
-        @Option(names = "--self-update", description = "Habilitar auto-update do agente",
-                defaultValue = "true")
-        boolean selfUpdateEnabled;
+        @Option(names = "--self-update", description = "Habilitar auto-update do agente (true/false)")
+        Boolean selfUpdateEnabled;
 
         @Override
         public Integer call() {
@@ -385,7 +387,12 @@ public class WonderAgentCommand implements Runnable {
                             wildflyHome,
                             AgentConfigInitializer.readYamlValue(existingYaml, "driver", "wildfly", "home").orElse(null),
                             AgentConfigInitializer.DEFAULT_WILDFLY_HOME));
-                    serviceMode = Boolean.parseBoolean(prompt(reader, "Gerenciar WildFly como serviço Windows? (true/false)", String.valueOf(serviceMode)));
+                    boolean defaultSvcMode = serviceMode != null
+                            ? serviceMode
+                            : AgentConfigInitializer.readYamlValue(existingYaml, "driver", "wildfly", "service-mode")
+                                    .map(Boolean::parseBoolean)
+                                    .orElse(true);
+                    serviceMode = Boolean.parseBoolean(prompt(reader, "Gerenciar WildFly como serviço Windows? (true/false)", String.valueOf(defaultSvcMode)));
                     dbUrl = prompt(reader, "JDBC URL do Oracle (vazio para ignorar)", firstNonBlank(dbUrl, ""));
                     if (dbUrl != null && !dbUrl.isBlank()) {
                         dbUser = prompt(reader, "Usuário Oracle", firstNonBlank(dbUser, ""));
@@ -394,9 +401,14 @@ public class WonderAgentCommand implements Runnable {
                     int promptPort = resolvedUiPort > 0
                             ? resolvedUiPort
                             : AgentConfigInitializer.readYamlValue(existingYaml, "agent", "ui", "port")
-                                    .map(s -> { try { return Integer.parseInt(s); } catch (NumberFormatException e) { return 9898; } })
+                                    .map(s -> { try { return Integer.parseInt(s); } catch (NumberFormatException e) { return AgentConfigInitializer.DEFAULT_UI_PORT; } })
                                     .orElse(AgentConfigInitializer.DEFAULT_UI_PORT);
-                    uiEnabled = Boolean.parseBoolean(prompt(reader, "Habilitar painel web local em 127.0.0.1:" + promptPort + "? (true/false)", String.valueOf(uiEnabled)));
+                    boolean defaultUi = uiEnabled != null
+                            ? uiEnabled
+                            : AgentConfigInitializer.readYamlValue(existingYaml, "agent", "ui", "enabled")
+                                    .map(Boolean::parseBoolean)
+                                    .orElse(true);
+                    uiEnabled = Boolean.parseBoolean(prompt(reader, "Habilitar painel web local em 127.0.0.1:" + promptPort + "? (true/false)", String.valueOf(defaultUi)));
                     resolvedUiPort = promptPort;
                 }
 
@@ -732,12 +744,37 @@ public class WonderAgentCommand implements Runnable {
         }
     }
 
+    static int runExclusiveOrFail(AgentOrchestrator orchestrator, Callable<Integer> action) throws Exception {
+        if (orchestrator == null) {
+            return action.call();
+        }
+        final int[] codeHolder = new int[]{ExitCode.OK};
+        final Exception[] errHolder = new Exception[1];
+        boolean acquired = orchestrator.tryRunExclusive(() -> {
+            try {
+                codeHolder[0] = action.call();
+            } catch (Exception e) {
+                errHolder[0] = e;
+            }
+        });
+        if (!acquired) {
+            System.err.println("ERRO: outra operação do WonderAgent já está em andamento (lock "
+                    + AgentOrchestrator.ORCHESTRATOR_LOCK_FILE + " ocupado).");
+            return ExitCode.SOFTWARE;
+        }
+        if (errHolder[0] != null) {
+            throw errHolder[0];
+        }
+        return codeHolder[0];
+    }
+
     @Unremovable
     @Dependent
     @Command(name = "apply-server", mixinStandardHelpOptions = true,
              description = "Extrai e instala o ZIP do WildFly já presente no cache local. Execute download-server antes.")
     static class ApplyServerCommand implements Callable<Integer> {
         @Inject WildflyProvisioner provisioner;
+        @Inject AgentOrchestrator orchestrator;
 
         @Option(names = "--version",
                 description = "Versão a aplicar. Se omitido, usa o ZIP mais recente no cache.")
@@ -746,9 +783,11 @@ public class WonderAgentCommand implements Runnable {
         @Override
         public Integer call() {
             try {
-                provisioner.applyFromCache(version, System.out::println);
-                return ExitCode.OK;
-            } catch (WildflyProvisioner.ProvisioningException e) {
+                return runExclusiveOrFail(orchestrator, () -> {
+                    provisioner.applyFromCache(version, System.out::println);
+                    return ExitCode.OK;
+                });
+            } catch (Exception e) {
                 System.err.println("ERRO: " + e.getMessage());
                 log.error("Falha no apply-server", e);
                 return ExitCode.SOFTWARE;
@@ -762,6 +801,7 @@ public class WonderAgentCommand implements Runnable {
              description = "Baixa e instala o WildFly (download-server + apply-server). Se já estiver na versão correta, não faz nada.")
     static class ProvisionarCommand implements Callable<Integer> {
         @Inject WildflyProvisioner provisioner;
+        @Inject AgentOrchestrator orchestrator;
 
         @Option(names = "--version",
                 description = "Versão do wildfly-provisioning. Se omitido, resolve a última versão publicada no Reposilite.")
@@ -770,13 +810,15 @@ public class WonderAgentCommand implements Runnable {
         @Override
         public Integer call() {
             try {
-                if (version != null) {
-                    provisioner.ensureVersion(version, System.out::println);
-                } else {
-                    provisioner.ensureLatestVersion(System.out::println);
-                }
-                return ExitCode.OK;
-            } catch (WildflyProvisioner.ProvisioningException e) {
+                return runExclusiveOrFail(orchestrator, () -> {
+                    if (version != null) {
+                        provisioner.ensureVersion(version, System.out::println);
+                    } else {
+                        provisioner.ensureLatestVersion(System.out::println);
+                    }
+                    return ExitCode.OK;
+                });
+            } catch (Exception e) {
                 System.err.println("ERRO: " + e.getMessage());
                 log.error("Falha no provision", e);
                 return ExitCode.SOFTWARE;
@@ -790,23 +832,31 @@ public class WonderAgentCommand implements Runnable {
              description = "Para o WildFly graciosamente. Se não parar no timeout, força encerramento via forceKill.")
     static class StopWildflyCommand implements Callable<Integer> {
         @Inject RuntimeDriver driver;
+        @Inject AgentOrchestrator orchestrator;
 
         @Override
         public Integer call() {
-            System.out.println("Parando WildFly...");
-            boolean stopped = driver.stop();
-            if (stopped) {
-                System.out.println("WildFly parado com sucesso.");
-                return ExitCode.OK;
+            try {
+                return runExclusiveOrFail(orchestrator, () -> {
+                    System.out.println("Parando WildFly...");
+                    boolean stopped = driver.stop();
+                    if (stopped) {
+                        System.out.println("WildFly parado com sucesso.");
+                        return ExitCode.OK;
+                    }
+                    System.out.println("stop() expirou — tentando forceKill...");
+                    boolean killed = driver.forceKill();
+                    if (killed) {
+                        System.out.println("WildFly encerrado forçadamente.");
+                        return ExitCode.OK;
+                    }
+                    System.err.println("AVISO: WildFly pode ainda estar rodando — verifique manualmente.");
+                    return ExitCode.SOFTWARE;
+                });
+            } catch (Exception e) {
+                System.err.println("ERRO ao parar WildFly: " + e.getMessage());
+                return ExitCode.SOFTWARE;
             }
-            System.out.println("stop() expirou — tentando forceKill...");
-            boolean killed = driver.forceKill();
-            if (killed) {
-                System.out.println("WildFly encerrado forçadamente.");
-                return ExitCode.OK;
-            }
-            System.err.println("AVISO: WildFly pode ainda estar rodando — verifique manualmente.");
-            return ExitCode.SOFTWARE;
         }
     }
 
@@ -816,17 +866,25 @@ public class WonderAgentCommand implements Runnable {
              description = "Inicia o WildFly e aguarda confirmar RUNNING dentro do timeout configurado.")
     static class StartWildflyCommand implements Callable<Integer> {
         @Inject RuntimeDriver driver;
+        @Inject AgentOrchestrator orchestrator;
 
         @Override
         public Integer call() {
-            System.out.println("Iniciando WildFly...");
-            boolean started = driver.start();
-            if (started) {
-                System.out.println("WildFly iniciado com sucesso.");
-                return ExitCode.OK;
+            try {
+                return runExclusiveOrFail(orchestrator, () -> {
+                    System.out.println("Iniciando WildFly...");
+                    boolean started = driver.start();
+                    if (started) {
+                        System.out.println("WildFly iniciado com sucesso.");
+                        return ExitCode.OK;
+                    }
+                    System.err.println("ERRO: WildFly não confirmou RUNNING dentro do timeout — verifique os logs.");
+                    return ExitCode.SOFTWARE;
+                });
+            } catch (Exception e) {
+                System.err.println("ERRO ao iniciar WildFly: " + e.getMessage());
+                return ExitCode.SOFTWARE;
             }
-            System.err.println("ERRO: WildFly não confirmou RUNNING dentro do timeout — verifique os logs.");
-            return ExitCode.SOFTWARE;
         }
     }
 

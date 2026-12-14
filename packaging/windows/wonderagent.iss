@@ -105,23 +105,59 @@ begin
     OptionsPage.Values[1] := False;
 end;
 
-{ Le um valor simples "chave: valor" de application.yaml existente para upgrades sobre instalacao manual CLI }
-function ReadExistingYamlValue(const FilePath, Key, Fallback: string): string;
+{ Le um valor escalar pelo caminho hierarquico "secao.subsecao.chave" (ex: "download.repository.url")
+  de um application.yaml existente, evitando colisao com chaves homonimas em outras secoes (ex: db.url) }
+function ReadExistingYamlPath(const FilePath, DottedKey, Fallback: string): string;
 var
   Lines: TArrayOfString;
-  I, ColonPos: Integer;
-  Trimmed, Prefix, RawVal: string;
+  PathKeys: array[0..9] of string;
+  PathIndents: array[0..9] of Integer;
+  Depth, I, J, Indent, ColonPos: Integer;
+  RawLine, Trimmed, Key, RawVal, FullKey: string;
 begin
   Result := Fallback;
   if not FileExists(FilePath) then Exit;
   if not LoadStringsFromFile(FilePath, Lines) then Exit;
-  Prefix := Key + ':';
+  Depth := 0;
+
   for I := 0 to GetArrayLength(Lines) - 1 do
   begin
-    Trimmed := Trim(Lines[I]);
-    if Pos(Prefix, Trimmed) = 1 then
+    RawLine := Lines[I];
+    Trimmed := Trim(RawLine);
+    if (Trimmed = '') or (Trimmed[1] = '#') or (Trimmed[1] = '-') then
+      Continue;
+
+    Indent := 0;
+    while (Indent < Length(RawLine)) and (RawLine[Indent + 1] = ' ') do
+      Indent := Indent + 1;
+
+    ColonPos := Pos(':', Trimmed);
+    if ColonPos <= 1 then
+      Continue;
+
+    Key := Trim(Copy(Trimmed, 1, ColonPos - 1));
+    if (Length(Key) >= 2) and (Key[1] = '"') and (Key[Length(Key)] = '"') then
+      Key := Copy(Key, 2, Length(Key) - 2);
+
+    while (Depth > 0) and (PathIndents[Depth - 1] >= Indent) do
+      Depth := Depth - 1;
+
+    if Depth <= 9 then
     begin
-      ColonPos := Pos(':', Trimmed);
+      PathKeys[Depth] := Key;
+      PathIndents[Depth] := Indent;
+      Depth := Depth + 1;
+    end;
+
+    FullKey := '';
+    for J := 0 to Depth - 1 do
+    begin
+      if J > 0 then FullKey := FullKey + '.';
+      FullKey := FullKey + PathKeys[J];
+    end;
+
+    if CompareText(FullKey, DottedKey) = 0 then
+    begin
       RawVal := Trim(Copy(Trimmed, ColonPos + 1, Length(Trimmed)));
       if (Length(RawVal) >= 2) and (RawVal[1] = '"') and (RawVal[Length(RawVal)] = '"') then
         RawVal := Copy(RawVal, 2, Length(RawVal) - 2);
@@ -150,12 +186,12 @@ begin
   CentralPage.Add('Token JWT do Agente:', True);
   CentralPage.Add('Intervalo de Poll (ISO-8601):', False);
   CentralPage.Values[0] := GetPreviousData('ClientId',
-    ReadExistingYamlValue(DefaultYaml, 'client-id', 'CONFIGURE-ME'));
+    ReadExistingYamlPath(DefaultYaml, 'agent.client-id', 'CONFIGURE-ME'));
   CentralPage.Values[1] := GetPreviousData('CentralUrl',
-    ReadExistingYamlValue(DefaultYaml, 'central-url', 'https://deploy.wonder.com.br'));
+    ReadExistingYamlPath(DefaultYaml, 'agent.central-url', 'https://deploy.wonder.com.br'));
   CentralPage.Values[2] := '';
   CentralPage.Values[3] := GetPreviousData('PollInterval',
-    ReadExistingYamlValue(DefaultYaml, 'poll-interval', 'PT300S'));
+    ReadExistingYamlPath(DefaultYaml, 'agent.poll-interval', 'PT300S'));
 
   // Pagina 2: Repositorio e WildFly
   RepoPage := CreateInputQueryPage(CentralPage.ID,
@@ -167,12 +203,12 @@ begin
   RepoPage.Add('Senha do Reposilite:', True);
   RepoPage.Add('Nome do WAR:', False);
   RepoPage.Values[0] := GetPreviousData('RepoUrl',
-    ReadExistingYamlValue(DefaultYaml, 'url', 'http://192.168.0.86:8082'));
+    ReadExistingYamlPath(DefaultYaml, 'download.repository.url', 'http://192.168.0.86:8082'));
   RepoPage.Values[1] := GetPreviousData('RepoUser',
-    ReadExistingYamlValue(DefaultYaml, 'username', 'wnfe-deploy'));
+    ReadExistingYamlPath(DefaultYaml, 'download.repository.username', 'wnfe-deploy'));
   RepoPage.Values[2] := '';
   RepoPage.Values[3] := GetPreviousData('ArtifactName',
-    ReadExistingYamlValue(DefaultYaml, 'artifact-name', 'wnfe.war'));
+    ReadExistingYamlPath(DefaultYaml, 'driver.wildfly.artifact-name', 'wnfe.war'));
 
   // Pagina 3: Banco Oracle (opcional)
   DbPage := CreateInputQueryPage(RepoPage.ID,
@@ -198,9 +234,11 @@ begin
   OptionsPage.Add('Habilitar auto-update automatico do agente');
   OptionsPage.Values[0] := StrToBoolDef(GetPreviousData('InstallAgentService', 'true'), True);
   OptionsPage.Values[1] := StrToBoolDef(GetPreviousData('WithWildflyService',
-    ReadExistingYamlValue(DefaultYaml, 'service-mode', 'true')), True);
-  OptionsPage.Values[2] := StrToBoolDef(GetPreviousData('UiEnabled', 'true'), True);
-  OptionsPage.Values[3] := StrToBoolDef(GetPreviousData('SelfUpdateEnabled', 'true'), True);
+    ReadExistingYamlPath(DefaultYaml, 'driver.wildfly.service-mode', 'true')), True);
+  OptionsPage.Values[2] := StrToBoolDef(GetPreviousData('UiEnabled',
+    ReadExistingYamlPath(DefaultYaml, 'agent.ui.enabled', 'true')), True);
+  OptionsPage.Values[3] := StrToBoolDef(GetPreviousData('SelfUpdateEnabled',
+    ReadExistingYamlPath(DefaultYaml, 'agent.self-update.enabled', 'true')), True);
   OptionsPage.CheckListBox.OnClickCheck := @OnOptionsClickCheck;
   OnOptionsClickCheck(nil);
 end;
@@ -269,6 +307,25 @@ begin
   end;
 end;
 
+{ Encerra apenas processos wonderagent.exe cujo ExecutablePath corresponde a esta instalacao ({app}),
+  preservando outras instalacoes na mesma maquina }
+procedure ForceKillExecutableAtPath(const TargetPath: string);
+var
+  PsExe, EscapedPath, PsCmd: string;
+  ResultCode: Integer;
+begin
+  PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  if not FileExists(PsExe) then PsExe := 'powershell.exe';
+  EscapedPath := TargetPath;
+  StringChangeEx(EscapedPath, '''', '''''', True);
+  PsCmd := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' +
+    '$p = ''' + EscapedPath + '''; ' +
+    'Get-CimInstance Win32_Process -Filter \"Name = ''wonderagent.exe''\" -ErrorAction SilentlyContinue | ' +
+    'Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -ieq $p) } | ' +
+    'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"';
+  Exec(PsExe, PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   AppDir, WrapperExe, ExePath, WinSwPath: string;
@@ -305,7 +362,7 @@ begin
 
   if not IsFileUnlockedForWrite(ExePath) then
   begin
-    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM wonderagent.exe', AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    ForceKillExecutableAtPath(ExePath);
     for Attempt := 1 to 10 do
     begin
       if IsFileUnlockedForWrite(ExePath) and IsFileUnlockedForWrite(WinSwPath) then Break;

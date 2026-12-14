@@ -12,8 +12,8 @@ Quando o servidor central retorna `agentVersion` (diferente de `agent.version`),
    - Para o serviço `WonderAgent` (via WinSW ou `sc stop`).
    - Cria backup `wonderagent.exe.bak`.
    - Substitui `wonderagent.exe` (com até 10 tentativas caso o Windows retenha lock temporário).
-   - Inicia o serviço `WonderAgent` e confirma estado `Running`.
-   - Em caso de falha na cópia ou no start, **restaura automaticamente `wonderagent.exe.bak`** e reinicia o serviço.
+   - Inicia o serviço `WonderAgent`, aguarda a gravação do marcador `.boot-healthy` pelo novo processo e confirma estabilidade do PID por 12s (em **downgrades** para versões anteriores à introdução de `.boot-healthy`, valida automaticamente pela permanência contínua do serviço `Running` + mesmo PID vivo por 25s).
+   - Em caso de falha na cópia, no start ou na validação de boot estável, **para o serviço, restaura automaticamente `wonderagent.exe.bak`** e reinicia a versão anterior.
 4. Todo o processo é registrado em `C:\ProgramData\WonderAgent\logs\self-update.log`.
 
 ## Disparo manual via CLI

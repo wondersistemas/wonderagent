@@ -250,8 +250,9 @@ public class AgentSelfUpdater {
         try {
             Files.createDirectories(logFile.getParent());
             Files.deleteIfExists(scriptFile);
+            boolean requireBootMarker = !isDowngrade(currentVersion, targetVersion);
             String script = renderUpdateScript(targetExe, stagedExe, workDir, logFile,
-                    WinSwServiceManager.AGENT_SERVICE_ID, ProcessHandle.current().pid());
+                    WinSwServiceManager.AGENT_SERVICE_ID, ProcessHandle.current().pid(), requireBootMarker);
             // UTF-8 com BOM (\uFEFF) garante parsing correto no Windows PowerShell 5.1 mesmo com caminhos acentuados
             Files.writeString(scriptFile, "\uFEFF" + script, StandardCharsets.UTF_8);
 
@@ -667,11 +668,60 @@ public class AgentSelfUpdater {
     }
 
     /**
-     * Gera o script PowerShell de atualização com backup, retries de substituição,
-     * verificação de boot estável (.boot-healthy + estabilidade do PID) e rollback automático.
+     * Detecta se {@code targetVersion} é um downgrade semântico em relação a {@code currentVersion}.
+     * Em downgrades para versões anteriores à introdução do marcador {@code .boot-healthy},
+     * o script valida a saúde pela permanência contínua do serviço Running + PID vivo por 25s.
+     */
+    static boolean isDowngrade(String currentVersion, String targetVersion) {
+        if (currentVersion == null || targetVersion == null) return false;
+        String cur = currentVersion.trim();
+        String tgt = targetVersion.trim();
+        if (cur.isEmpty() || tgt.isEmpty()
+                || "manual".equalsIgnoreCase(tgt)
+                || "latest".equalsIgnoreCase(tgt)) {
+            return false;
+        }
+        return compareSemverLike(tgt, cur) < 0;
+    }
+
+    private static int compareSemverLike(String a, String b) {
+        String[] aParts = a.split("-", 2);
+        String[] bParts = b.split("-", 2);
+        String[] aNums = aParts[0].split("\\.");
+        String[] bNums = bParts[0].split("\\.");
+        int len = Math.max(aNums.length, bNums.length);
+        for (int i = 0; i < len; i++) {
+            int av = i < aNums.length ? parseIntSafe(aNums[i], 0) : 0;
+            int bv = i < bNums.length ? parseIntSafe(bNums[i], 0) : 0;
+            if (av != bv) {
+                return Integer.compare(av, bv);
+            }
+        }
+        boolean aPre = aParts.length > 1 && !aParts[1].isBlank();
+        boolean bPre = bParts.length > 1 && !bParts[1].isBlank();
+        if (aPre == bPre) {
+            return aPre ? aParts[1].compareToIgnoreCase(bParts[1]) : 0;
+        }
+        // Versão pré-release (ex: 1.1.0-SNAPSHOT) é menor que release final (1.1.0)
+        return aPre ? -1 : 1;
+    }
+
+    /**
+     * Gera o script PowerShell de atualização exigindo {@code .boot-healthy} por padrão.
      */
     public static String renderUpdateScript(Path targetExe, Path stagedExe, Path workDir,
                                             Path logFile, String serviceName, long currentPid) {
+        return renderUpdateScript(targetExe, stagedExe, workDir, logFile, serviceName, currentPid, true);
+    }
+
+    /**
+     * Gera o script PowerShell de atualização com backup, retries de substituição,
+     * verificação de boot estável (.boot-healthy em upgrades, ou estabilidade contínua de PID
+     * em downgrades para versões legadas) e rollback automático.
+     */
+    public static String renderUpdateScript(Path targetExe, Path stagedExe, Path workDir,
+                                            Path logFile, String serviceName, long currentPid,
+                                            boolean requireBootMarker) {
         String target = psEscape(targetExe.toAbsolutePath().toString());
         String staged = psEscape(stagedExe.toAbsolutePath().toString());
         String backup = psEscape(targetExe.toAbsolutePath().toString() + ".bak");
@@ -684,17 +734,19 @@ public class AgentSelfUpdater {
                 : workDir.toAbsolutePath();
         String bootMarker = psEscape(homeFromLog.resolve(BOOT_HEALTHY_MARKER_NAME).toString());
         String svc = psEscape(serviceName);
+        String psRequireMarker = requireBootMarker ? "$true" : "$false";
 
         return """
                 $ErrorActionPreference = 'Stop'
-                $TargetExe  = '%s'
-                $StagedExe  = '%s'
-                $BackupExe  = '%s'
-                $WrapperExe = '%s'
-                $LogFile    = '%s'
-                $BootMarker = '%s'
-                $Service    = '%s'
-                $ParentPid  = %d
+                $TargetExe         = '%s'
+                $StagedExe         = '%s'
+                $BackupExe         = '%s'
+                $WrapperExe        = '%s'
+                $LogFile           = '%s'
+                $BootMarker        = '%s'
+                $Service           = '%s'
+                $ParentPid         = %d
+                $RequireBootMarker = %s
 
                 function Write-Log($msg) {
                     $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
@@ -737,8 +789,41 @@ public class AgentSelfUpdater {
                     return $false
                 }
 
+                function Find-TargetAgentPid {
+                    $procs = Get-CimInstance Win32_Process -Filter "Name = 'wonderagent.exe'" -ErrorAction SilentlyContinue
+                    foreach ($pr in $procs) {
+                        if ($pr.ProcessId -ne $ParentPid -and $pr.ExecutablePath -and ($pr.ExecutablePath -ieq $TargetExe)) {
+                            return [int]$pr.ProcessId
+                        }
+                    }
+                    return 0
+                }
+
                 function Confirm-AgentHealthyBoot {
                     $bootPid = 0
+                    if (-not $RequireBootMarker) {
+                        Write-Log "Modo downgrade detectado - validando servico Running + PID estavel por 25s (sem exigir .boot-healthy)"
+                        for ($i = 0; $i -lt 20; $i++) {
+                            $bootPid = Find-TargetAgentPid
+                            if ($bootPid -gt 0) { break }
+                            Start-Sleep -Seconds 1
+                        }
+                        if ($bootPid -le 0) {
+                            Write-Log "Processo wonderagent.exe ($TargetExe) nao encontrado apos start no downgrade"
+                            return $false
+                        }
+                        for ($j = 0; $j -lt 25; $j++) {
+                            Start-Sleep -Seconds 1
+                            $s = Get-Service -Name $Service -ErrorAction SilentlyContinue
+                            $p = Get-Process -Id $bootPid -ErrorAction SilentlyContinue
+                            if (-not $s -or $s.Status -ne 'Running' -or -not $p) {
+                                Write-Log "Processo do agente (PID=$bootPid) morreu ou reiniciou durante validacao de downgrade"
+                                return $false
+                            }
+                        }
+                        return $true
+                    }
+
                     for ($i = 0; $i -lt 45; $i++) {
                         $s = Get-Service -Name $Service -ErrorAction SilentlyContinue
                         if ($s -and $s.Status -eq 'Running' -and (Test-Path $BootMarker)) {
@@ -829,7 +914,7 @@ public class AgentSelfUpdater {
                         }
                     }
                 }
-                """.formatted(target, staged, backup, wrapperExe, logPath, bootMarker, svc, currentPid);
+                """.formatted(target, staged, backup, wrapperExe, logPath, bootMarker, svc, currentPid, psRequireMarker);
     }
 
     private boolean isWindows() {

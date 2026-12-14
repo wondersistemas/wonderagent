@@ -406,6 +406,46 @@ class AgentSelfUpdaterTest {
         assertThat(AgentSelfUpdater.extractVersionFromProbeOutput(raw)).isEqualTo("1.2.0");
     }
 
+    @Test
+    void isDowngradeEScriptDeDowngrade_naoExigeBootMarkerEMantemTemplateAscii() throws Exception {
+        assertThat(AgentSelfUpdater.isDowngrade("1.2.0", "1.1.9")).isTrue();
+        assertThat(AgentSelfUpdater.isDowngrade("1.1.0", "1.1.0-SNAPSHOT")).isTrue();
+        assertThat(AgentSelfUpdater.isDowngrade("1.1.0", "1.1.0")).isFalse();
+        assertThat(AgentSelfUpdater.isDowngrade("1.1.0", "1.2.0")).isFalse();
+        assertThat(AgentSelfUpdater.isDowngrade("1.1.0", "manual")).isFalse();
+
+        byte[] payload = "MZ-downgrade-binary".getBytes(StandardCharsets.UTF_8);
+        server.createContext("/wonderagent-0.9.0.exe", ex -> {
+            ex.sendResponseHeaders(200, payload.length);
+            ex.getResponseBody().write(payload);
+            ex.getResponseBody().close();
+        });
+        Path tmp = tempDir.resolve("v090.bin");
+        Files.write(tmp, payload);
+        String sha = AgentSelfUpdater.sha256(tmp);
+        Path targetExe = tempDir.resolve("wonderagent.exe");
+        Files.writeString(targetExe, "v1.0.0-binary");
+
+        List<List<String>> launched = new ArrayList<>();
+        AgentSelfUpdater updater = configuredUpdater(launched, true);
+
+        boolean triggered = updater.applyUpdate(
+                "0.9.0",
+                "http://127.0.0.1:" + port + "/wonderagent-0.9.0.exe",
+                sha,
+                targetExe,
+                msg -> {});
+
+        assertThat(triggered).isTrue();
+        String script = Files.readString(tempDir.resolve("downloads").resolve("apply-agent-update.ps1"), StandardCharsets.UTF_8);
+        assertThat(script).contains("$RequireBootMarker = $false");
+        String withoutBom = script.startsWith("\uFEFF") ? script.substring(1) : script;
+        // Se tempDir for ASCII, o script inteiro deve continuar 100% ASCII
+        if (tempDir.toString().chars().allMatch(c -> c < 128)) {
+            assertThat(withoutBom.chars().allMatch(c -> c < 128)).isTrue();
+        }
+    }
+
     private AgentSelfUpdater configuredUpdater(List<List<String>> launched, boolean windows) throws Exception {
         AgentSelfUpdater u = new AgentSelfUpdater(launched::add, windows);
         configureFields(u);

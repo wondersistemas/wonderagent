@@ -217,4 +217,59 @@ class AgentConfigInitializerTest {
         assertThat(Files.readString(result.envPath()))
                 .contains("WILDFLY_SERVICE_NAME=WonderWildFly");
     }
+
+    @Test
+    void writeConfiguration_preservaBooleansOmitidosDatasIsoListasDeMapasEExpandePlaceholders() throws Exception {
+        Path existingYaml = tempDir.resolve("application.yaml");
+        Files.writeString(existingYaml, """
+                agent:
+                  client-id: "cli-01"
+                  ui:
+                    enabled: false
+                    port: 9898
+                  self-update:
+                    enabled: false
+                driver:
+                  wildfly:
+                    home: "${CUSTOM_WF_HOME:D:/wf-default}"
+                    service-mode: false
+                custom:
+                  since: 2024-01-01
+                  targets:
+                    - name: "norte"
+                      port: 8081
+                """);
+
+        AgentConfigInitializer init = new AgentConfigInitializer();
+        // Simula wonderagent init --non-interactive manual sem --service-mode / --ui-enabled / --self-update (todos null)
+        var params = new AgentConfigInitializer.InitParams(
+                tempDir, "cli-01", null, null, null, null, null, null, null, null, null,
+                (Boolean) null, null, null, null, null, (Boolean) null, 0, (Boolean) null
+        );
+
+        var result = init.writeConfiguration(params);
+        String yaml = Files.readString(result.yamlPath());
+
+        // Booleans false existentes não foram sobrescritos por true!
+        assertThat(AgentConfigInitializer.readYamlValue(result.yamlPath(), "agent", "ui", "enabled")).contains("false");
+        assertThat(AgentConfigInitializer.readYamlValue(result.yamlPath(), "agent", "self-update", "enabled")).contains("false");
+        assertThat(AgentConfigInitializer.readYamlValue(result.yamlPath(), "driver", "wildfly", "service-mode")).contains("false");
+        assertThat(Files.readString(result.envPath())).contains("WILDFLY_SERVICE_MODE=false");
+
+        // Data ISO preservada como "2024-01-01" (não convertida em java.util.Date.toString())
+        assertThat(yaml).contains("since: \"2024-01-01\"");
+        // Lista de mapas serializada como bloco YAML válido (não "{name=norte, port=8081}")
+        assertThat(yaml).doesNotContain("{name=");
+        assertThat(yaml).contains("- name: \"norte\"");
+        assertThat(yaml).contains("port: 8081");
+
+        // Placeholder ${CUSTOM_WF_HOME:D:/wf-default} expande para o default D:/wf-default
+        assertThat(AgentConfigInitializer.resolveConfiguredWildflyHome(tempDir))
+                .isEqualTo(Path.of("D:/wf-default"));
+
+        // Placeholder sem valor nem default faz fallback seguro para {workDir}/wildfly
+        Files.writeString(existingYaml, "driver:\n  wildfly:\n    home: \"${UNRESOLVED_WF_VAR_XYZ}\"\n");
+        assertThat(AgentConfigInitializer.resolveConfiguredWildflyHome(tempDir))
+                .isEqualTo(tempDir.resolve("wildfly"));
+    }
 }

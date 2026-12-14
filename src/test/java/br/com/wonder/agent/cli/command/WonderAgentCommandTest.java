@@ -38,9 +38,16 @@ class WonderAgentCommandTest {
         @InjectMocks WonderAgentCommand.VerifAtualizacaoCommand command;
 
         @Test
-        void run_delegaAoOrchestratorPollNow() {
-            command.run();
+        void call_quandoPollNowExecuta_retornaZero() {
+            when(orchestrator.pollNow(any())).thenReturn(true);
+            assertThat(command.call()).isEqualTo(ExitCode.OK);
             verify(orchestrator).pollNow(any());
+        }
+
+        @Test
+        void call_quandoPollNowPuladoPorConcorrencia_retornaExitCodeNaoZero() {
+            when(orchestrator.pollNow(any())).thenReturn(false);
+            assertThat(command.call()).isEqualTo(ExitCode.SOFTWARE);
         }
     }
 
@@ -278,6 +285,21 @@ class WonderAgentCommandTest {
             doThrow(new WildflyProvisioner.ProvisioningException("falha", null))
                     .when(provisioner).ensureLatestVersion(any());
             assertThat(command.call()).isEqualTo(ExitCode.SOFTWARE);
+        }
+    }
+
+    @Nested
+    class StopWildflyLockTest {
+        @Mock RuntimeDriver driver;
+        @Mock AgentOrchestrator orchestrator;
+        @InjectMocks WonderAgentCommand.StopWildflyCommand command;
+
+        @Test
+        void call_quandoLockEntreProcessosOcupado_retornaErroSemPararWildfly() {
+            when(orchestrator.tryRunExclusive(any())).thenReturn(false);
+
+            assertThat(command.call()).isEqualTo(ExitCode.SOFTWARE);
+            org.mockito.Mockito.verifyNoInteractions(driver);
         }
     }
 }

@@ -347,6 +347,32 @@ class AgentOrchestratorTest {
         assertThat(ranAfter.get()).isTrue();
     }
 
+    @Test
+    void isBusy_chamadoConcorrentementeNaMesmaJvm_nuncaCancelaTryRunExclusivePorFalsoLock(
+            @org.junit.jupiter.api.io.TempDir Path sharedHome) throws Exception {
+        setField(orchestrator, "agentHome", sharedHome.toString());
+        // Garante que o arquivo .orchestrator.lock já existe para exercitar isCrossProcessLockHeldByOther()
+        assertThat(orchestrator.tryRunExclusive(() -> {})).isTrue();
+
+        java.util.concurrent.atomic.AtomicBoolean keepPollingBusy = new java.util.concurrent.atomic.AtomicBoolean(true);
+        Thread busyPoller = new Thread(() -> {
+            while (keepPollingBusy.get()) {
+                orchestrator.isBusy();
+            }
+        });
+        busyPoller.start();
+        try {
+            for (int i = 0; i < 150; i++) {
+                boolean ok = orchestrator.tryRunExclusive(() -> {});
+                assertThat(ok).as("Iteração %d não pode falhar por OverlappingFileLockException do próprio processo", i)
+                        .isTrue();
+            }
+        } finally {
+            keepPollingBusy.set(false);
+            busyPoller.join(2000);
+        }
+    }
+
     private void setField(Object target, String fieldName, Object value) throws Exception {
         var field = target.getClass().getDeclaredField(fieldName);
         field.setAccessible(true);

@@ -70,6 +70,7 @@ public class AgentOrchestrator {
     String agentHome;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final Object fileLockMonitor = new Object();
 
     // Só true quando iniciado como serviço (WonderAgentCommand.run()).
     // Subcomandos single-shot (check, update, deploy) nunca ativam o scheduler.
@@ -147,14 +148,22 @@ public class AgentOrchestrator {
                 if (lockPath.getParent() != null) {
                     Files.createDirectories(lockPath.getParent());
                 }
-                lockChannel = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-                try {
-                    fileLock = lockChannel.tryLock();
-                } catch (OverlappingFileLockException e) {
-                    fileLock = null;
-                } catch (IOException e) {
-                    log.debug("Não foi possível adquirir lock de arquivo {}: {}", lockPath, e.getMessage());
-                    fileLock = null;
+                // Sincroniza com isCrossProcessLockHeldByOther() para que um probe rápido de isBusy()
+                // dentro da mesma JVM nunca provoque OverlappingFileLockException espúrio aqui.
+                synchronized (fileLockMonitor) {
+                    lockChannel = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                    try {
+                        fileLock = lockChannel.tryLock();
+                    } catch (OverlappingFileLockException e) {
+                        fileLock = null;
+                    } catch (IOException e) {
+                        log.debug("Não foi possível adquirir lock de arquivo {}: {}", lockPath, e.getMessage());
+                        fileLock = null;
+                    }
+                    if (fileLock == null) {
+                        try { lockChannel.close(); } catch (IOException ignored) {}
+                        lockChannel = null;
+                    }
                 }
                 if (fileLock == null) {
                     log.info("Operação exclusiva bloqueada: outro processo do WonderAgent detém {}", lockPath);
@@ -167,11 +176,13 @@ public class AgentOrchestrator {
             log.warn("Falha ao preparar lock entre processos em {}: {}", agentHome, e.getMessage());
             return false;
         } finally {
-            if (fileLock != null) {
-                try { fileLock.release(); } catch (IOException ignored) {}
-            }
-            if (lockChannel != null) {
-                try { lockChannel.close(); } catch (IOException ignored) {}
+            synchronized (fileLockMonitor) {
+                if (fileLock != null) {
+                    try { fileLock.release(); } catch (IOException ignored) {}
+                }
+                if (lockChannel != null) {
+                    try { lockChannel.close(); } catch (IOException ignored) {}
+                }
             }
             running.set(false);
         }
@@ -185,14 +196,19 @@ public class AgentOrchestrator {
         if (!Files.isRegularFile(lockPath)) {
             return false;
         }
-        try (FileChannel ch = FileChannel.open(lockPath, StandardOpenOption.WRITE)) {
-            try (FileLock probe = ch.tryLock()) {
-                return probe == null;
-            } catch (OverlappingFileLockException e) {
+        synchronized (fileLockMonitor) {
+            if (running.get()) {
                 return true;
             }
-        } catch (IOException e) {
-            return false;
+            try (FileChannel ch = FileChannel.open(lockPath, StandardOpenOption.WRITE)) {
+                try (FileLock probe = ch.tryLock()) {
+                    return probe == null;
+                } catch (OverlappingFileLockException e) {
+                    return true;
+                }
+            } catch (IOException e) {
+                return false;
+            }
         }
     }
 

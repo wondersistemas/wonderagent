@@ -81,17 +81,23 @@ public class WinSwServiceManager {
         if (!System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win")) {
             return ServiceState.UNKNOWN;
         }
+        Process p = null;
         try {
             ProcessBuilder pb = new ProcessBuilder("sc.exe", "query", serviceId)
                     .redirectErrorStream(true);
             if (workingDir != null && Files.isDirectory(workingDir)) {
                 pb.directory(workingDir.toFile());
             }
-            Process p = pb.start();
-            byte[] out;
-            try (InputStream in = p.getInputStream()) {
-                out = in.readAllBytes();
-            }
+            p = pb.start();
+            Process proc = p;
+            java.util.concurrent.CompletableFuture<byte[]> stdoutFuture =
+                    java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                        try (InputStream in = proc.getInputStream()) {
+                            return in.readAllBytes();
+                        } catch (IOException e) {
+                            return new byte[0];
+                        }
+                    });
             if (!p.waitFor(10, TimeUnit.SECONDS)) {
                 p.destroyForcibly();
                 return ServiceState.UNKNOWN;
@@ -101,6 +107,7 @@ public class WinSwServiceManager {
             if (rc == 1060) {
                 return ServiceState.NOT_INSTALLED;
             }
+            byte[] out = stdoutFuture.get(2, TimeUnit.SECONDS);
             String text = new String(out, StandardCharsets.UTF_8).toUpperCase(Locale.ROOT);
             if (text.contains("1060")) {
                 return ServiceState.NOT_INSTALLED;
@@ -113,9 +120,11 @@ public class WinSwServiceManager {
             }
             return ServiceState.UNKNOWN;
         } catch (InterruptedException e) {
+            if (p != null) p.destroyForcibly();
             Thread.currentThread().interrupt();
             return ServiceState.UNKNOWN;
         } catch (Exception e) {
+            if (p != null) p.destroyForcibly();
             return ServiceState.UNKNOWN;
         }
     }

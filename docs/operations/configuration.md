@@ -39,7 +39,8 @@ C:\ProgramData\WonderAgent\          ← agent.home
 
 Para instalar o WildFly em outro lugar, basta sobrescrever `driver.wildfly.home`
 no `application.yaml` — os demais caminhos que derivam dele se ajustam automaticamente,
-e atualizações via `wonderagent init` / instalador preservam esse valor e quaisquer chaves customizadas.
+e atualizações via `wonderagent init` / instalador preservam esse valor e quaisquer chaves customizadas
+(observação: como o merge regrava a árvore YAML estruturada, comentários `#` manuais dentro do `application.yaml` não são mantidos).
 
 ---
 

@@ -2,7 +2,13 @@ package br.com.wonder.agent.core.config;
 
 import jakarta.enterprise.context.ApplicationScoped;
 import lombok.extern.slf4j.Slf4j;
+import org.yaml.snakeyaml.DumperOptions;
+import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.constructor.SafeConstructor;
+import org.yaml.snakeyaml.nodes.Tag;
+import org.yaml.snakeyaml.representer.Representer;
+import org.yaml.snakeyaml.resolver.Resolver;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -21,6 +27,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Gera e atualiza os arquivos de configuração do WonderAgent (application.yaml e .env).
@@ -52,6 +60,8 @@ public class AgentConfigInitializer {
     public static final String DEFAULT_WILDFLY_HOME = "${agent.home}/wildfly";
     public static final String DEFAULT_SERVICE_NAME = "WildFly";
     public static final int DEFAULT_UI_PORT = 9898;
+
+    private static final Pattern PLACEHOLDER_PATTERN = Pattern.compile("\\$\\{([^}:]+)(?::([^}]*))?}");
 
     @FunctionalInterface
     public interface AclCommandRunner {
@@ -99,15 +109,42 @@ public class AgentConfigInitializer {
             String artifactName,
             String healthCheckUrl,
             String wildflyHome,
-            boolean serviceMode,
+            Boolean serviceMode,
             String serviceName,
             String dbUrl,
             String dbUsername,
             String dbPassword,
-            boolean uiEnabled,
+            Boolean uiEnabled,
             int uiPort,
-            boolean selfUpdateEnabled
-    ) {}
+            Boolean selfUpdateEnabled
+    ) {
+        public InitParams(
+                Path targetDir,
+                String clientId,
+                String centralUrl,
+                String jwtToken,
+                String pollInterval,
+                String repoUrl,
+                String repoUsername,
+                String repoPassword,
+                String artifactName,
+                String healthCheckUrl,
+                String wildflyHome,
+                boolean serviceMode,
+                String serviceName,
+                String dbUrl,
+                String dbUsername,
+                String dbPassword,
+                boolean uiEnabled,
+                int uiPort,
+                boolean selfUpdateEnabled
+        ) {
+            this(targetDir, clientId, centralUrl, jwtToken, pollInterval, repoUrl, repoUsername,
+                    repoPassword, artifactName, healthCheckUrl, wildflyHome,
+                    Boolean.valueOf(serviceMode), serviceName, dbUrl, dbUsername, dbPassword,
+                    Boolean.valueOf(uiEnabled), uiPort, Boolean.valueOf(selfUpdateEnabled));
+        }
+    }
 
     public record InitResult(Path yamlPath, Path envPath) {}
 
@@ -133,13 +170,18 @@ public class AgentConfigInitializer {
         String renderedYaml = renderMergedApplicationYaml(params, dir, existingYaml);
         Files.writeString(yamlPath, renderedYaml, StandardCharsets.UTF_8);
 
-        // Resolve o service-name efetivo (preservando o do YAML existente caso não informado) para o .env
+        // Resolve o service-name e service-mode efetivos (preservando os do YAML existente caso não informados) para o .env
         String effectiveServiceName = firstNonBlank(
                 params.serviceName(),
                 getNestedString(existingYaml, "driver", "wildfly", "service-name"),
                 DEFAULT_SERVICE_NAME
         );
-        writeEnvFile(envPath, buildEnvVars(params, effectiveServiceName));
+        boolean effectiveServiceMode = resolveBoolean(
+                params.serviceMode(),
+                getNestedObject(existingYaml, "driver", "wildfly", "service-mode"),
+                true
+        );
+        writeEnvFile(envPath, buildEnvVars(params, effectiveServiceMode, effectiveServiceName));
         restrictSecretFilePermissions(envPath);
 
         log.info("Configuração gravada com permissões restritas em {} e {}", yamlPath, envPath);
@@ -168,7 +210,7 @@ public class AgentConfigInitializer {
         }
 
         Map<String, Object> ui = ensureSection(agent, "ui");
-        ui.put("enabled", p.uiEnabled());
+        ui.put("enabled", resolveBoolean(p.uiEnabled(), ui.get("enabled"), true));
         if (p.uiPort() > 0) {
             ui.put("port", p.uiPort());
         } else if (!ui.containsKey("port")) {
@@ -176,7 +218,7 @@ public class AgentConfigInitializer {
         }
 
         Map<String, Object> selfUpdate = ensureSection(agent, "self-update");
-        selfUpdate.put("enabled", p.selfUpdateEnabled());
+        selfUpdate.put("enabled", resolveBoolean(p.selfUpdateEnabled(), selfUpdate.get("enabled"), true));
 
         Map<String, Object> driver = ensureSection(root, "driver");
         if (!driver.containsKey("type")) {
@@ -189,7 +231,7 @@ public class AgentConfigInitializer {
         putResolvedString(wildfly, "home", normalizedWfHome, DEFAULT_WILDFLY_HOME);
         putResolvedString(wildfly, "artifact-name", p.artifactName(), DEFAULT_ARTIFACT_NAME);
         putResolvedString(wildfly, "health-check-url", p.healthCheckUrl(), DEFAULT_HEALTH_URL);
-        wildfly.put("service-mode", p.serviceMode());
+        wildfly.put("service-mode", resolveBoolean(p.serviceMode(), wildfly.get("service-mode"), true));
         putResolvedString(wildfly, "service-name", p.serviceName(), DEFAULT_SERVICE_NAME);
 
         Map<String, Object> download = ensureSection(root, "download");
@@ -214,7 +256,9 @@ public class AgentConfigInitializer {
 
     /**
      * Resolve o diretório {@code driver.wildfly.home} configurado em {@code {workDir}/application.yaml},
-     * expandindo {@code ${agent.home}} para {@code workDir}. Se ausente, retorna {@code {workDir}/wildfly}.
+     * expandindo {@code ${agent.home}} e demais placeholders {@code ${VAR:default}} (via propriedades de
+     * sistema, variáveis de ambiente ou {@code {workDir}/.env}). Caso persista placeholder não resolvido,
+     * faz fallback seguro para {@code {workDir}/wildfly}.
      */
     public static Path resolveConfiguredWildflyHome(Path workDir) {
         Path yaml = workDir.resolve("application.yaml");
@@ -224,8 +268,58 @@ public class AgentConfigInitializer {
         }
         String agentHomeStr = readYamlValue(yaml, "agent", "home")
                 .orElseGet(() -> workDir.toAbsolutePath().toString().replace("\\", "/"));
-        String expanded = raw.get().replace("${agent.home}", agentHomeStr);
+        Map<String, String> dotEnv = readDotEnvMap(workDir.resolve(".env"));
+        String expanded = expandPlaceholders(raw.get(), agentHomeStr, dotEnv);
+        if (expanded.contains("${")) {
+            log.warn("Placeholder não resolvido em driver.wildfly.home ('{}') — usando fallback {}/wildfly",
+                    raw.get(), workDir);
+            return workDir.resolve("wildfly");
+        }
         return Path.of(expanded);
+    }
+
+    private static String expandPlaceholders(String input, String agentHomeStr, Map<String, String> dotEnv) {
+        String current = input.replace("${agent.home}", agentHomeStr);
+        Matcher m = PLACEHOLDER_PATTERN.matcher(current);
+        StringBuilder sb = new StringBuilder();
+        while (m.find()) {
+            String key = m.group(1).trim();
+            String defVal = m.group(2);
+            String resolved = System.getProperty(key);
+            if (resolved == null || resolved.isBlank()) {
+                resolved = System.getenv(key);
+            }
+            if ((resolved == null || resolved.isBlank()) && dotEnv != null) {
+                resolved = dotEnv.get(key);
+            }
+            if ((resolved == null || resolved.isBlank()) && defVal != null) {
+                resolved = defVal;
+            }
+            if (resolved != null) {
+                m.appendReplacement(sb, Matcher.quoteReplacement(resolved));
+            } else {
+                m.appendReplacement(sb, Matcher.quoteReplacement(m.group(0)));
+            }
+        }
+        m.appendTail(sb);
+        return sb.toString();
+    }
+
+    private static Map<String, String> readDotEnvMap(Path envFile) {
+        if (envFile == null || !Files.isRegularFile(envFile)) {
+            return Map.of();
+        }
+        Map<String, String> vars = new LinkedHashMap<>();
+        try {
+            for (String line : Files.readAllLines(envFile, StandardCharsets.UTF_8)) {
+                String k = extractKey(line);
+                if (k != null) {
+                    int eq = line.indexOf('=');
+                    vars.put(k, line.substring(eq + 1).trim());
+                }
+            }
+        } catch (IOException ignored) {}
+        return vars;
     }
 
     static Map<String, Object> loadYamlMapIfExists(Path yamlFile) {
@@ -233,7 +327,7 @@ public class AgentConfigInitializer {
             return Map.of();
         }
         try {
-            Object loaded = new Yaml().load(Files.readString(yamlFile, StandardCharsets.UTF_8));
+            Object loaded = createStringPreservingYaml().load(Files.readString(yamlFile, StandardCharsets.UTF_8));
             if (loaded instanceof Map<?, ?> rawMap) {
                 return castToStringMap(rawMap);
             }
@@ -241,6 +335,38 @@ public class AgentConfigInitializer {
             log.warn("Não foi possível parsear {} existente para merge (recriando): {}", yamlFile, e.getMessage());
         }
         return Map.of();
+    }
+
+    private static Yaml createStringPreservingYaml() {
+        LoaderOptions loaderOpts = new LoaderOptions();
+        DumperOptions dumperOpts = new DumperOptions();
+        Resolver noTimestampResolver = new Resolver() {
+            @Override
+            protected void addImplicitResolvers() {
+                addImplicitResolver(Tag.BOOL, BOOL, "yYnNtTfFoO", 10);
+                addImplicitResolver(Tag.INT, INT, "-+0123456789", 10);
+                addImplicitResolver(Tag.FLOAT, FLOAT, "-+0123456789.", 10);
+                addImplicitResolver(Tag.MERGE, MERGE, "<", 10);
+                addImplicitResolver(Tag.NULL, NULL, "~nN\0", 10);
+                addImplicitResolver(Tag.NULL, EMPTY, null, 10);
+                // Omite Tag.TIMESTAMP para que datas ISO (ex: 2024-01-01) permaneçam String
+            }
+        };
+        return new Yaml(new SafeConstructor(loaderOpts), new Representer(dumperOpts), dumperOpts, loaderOpts, noTimestampResolver);
+    }
+
+    private static List<Object> deepCopyList(List<?> list) {
+        List<Object> out = new ArrayList<>(list.size());
+        for (Object item : list) {
+            if (item instanceof Map<?, ?> nested) {
+                out.add(castToStringMap(nested));
+            } else if (item instanceof List<?> subList) {
+                out.add(deepCopyList(subList));
+            } else {
+                out.add(item);
+            }
+        }
+        return out;
     }
 
     private static Map<String, Object> castToStringMap(Map<?, ?> source) {
@@ -253,7 +379,7 @@ public class AgentConfigInitializer {
             if (val instanceof Map<?, ?> nested) {
                 copy.put(key, castToStringMap(nested));
             } else if (val instanceof List<?> list) {
-                copy.put(key, new ArrayList<>(list));
+                copy.put(key, deepCopyList(list));
             } else {
                 copy.put(key, val);
             }
@@ -293,7 +419,7 @@ public class AgentConfigInitializer {
         target.put(key, defaultIfMissing);
     }
 
-    private static String getNestedString(Map<String, Object> root, String... keys) {
+    private static Object getNestedObject(Map<String, Object> root, String... keys) {
         Object cur = root;
         for (String k : keys) {
             if (!(cur instanceof Map<?, ?> map)) {
@@ -301,7 +427,27 @@ public class AgentConfigInitializer {
             }
             cur = map.get(k);
         }
+        return cur;
+    }
+
+    private static String getNestedString(Map<String, Object> root, String... keys) {
+        Object cur = getNestedObject(root, keys);
         return cur != null ? String.valueOf(cur) : null;
+    }
+
+    private static boolean resolveBoolean(Boolean explicitValue, Object existingValue, boolean defaultIfMissing) {
+        if (explicitValue != null) {
+            return explicitValue;
+        }
+        if (existingValue instanceof Boolean b) {
+            return b;
+        }
+        if (existingValue != null) {
+            String s = String.valueOf(existingValue).trim();
+            if ("true".equalsIgnoreCase(s)) return true;
+            if ("false".equalsIgnoreCase(s)) return false;
+        }
+        return defaultIfMissing;
     }
 
     @SuppressWarnings("unchecked")
@@ -329,11 +475,56 @@ public class AgentConfigInitializer {
                 } else {
                     sb.append(pad).append(key).append(":\n");
                     for (Object item : list) {
-                        sb.append(pad).append("  - ").append(formatYamlScalar(item)).append("\n");
+                        if (item instanceof Map<?, ?> itemMap) {
+                            dumpYamlListMapItem(sb, (Map<String, Object>) itemMap, indent + 2);
+                        } else {
+                            sb.append(pad).append("  - ").append(formatYamlScalar(item)).append("\n");
+                        }
                     }
                 }
             } else {
                 sb.append(pad).append(key).append(": ").append(formatYamlScalar(val)).append("\n");
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void dumpYamlListMapItem(StringBuilder sb, Map<String, Object> itemMap, int listIndent) {
+        String dashPad = " ".repeat(listIndent);
+        String contPad = " ".repeat(listIndent + 2);
+        if (itemMap.isEmpty()) {
+            sb.append(dashPad).append("- {}\n");
+            return;
+        }
+        boolean first = true;
+        for (Map.Entry<String, Object> e : itemMap.entrySet()) {
+            String prefix = first ? (dashPad + "- ") : contPad;
+            first = false;
+            String k = formatYamlKey(e.getKey());
+            Object v = e.getValue();
+            if (v instanceof Map<?, ?> nested) {
+                Map<String, Object> nestedTyped = (Map<String, Object>) nested;
+                if (nestedTyped.isEmpty()) {
+                    sb.append(prefix).append(k).append(": {}\n");
+                } else {
+                    sb.append(prefix).append(k).append(":\n");
+                    dumpYamlMap(sb, nestedTyped, listIndent + 4, false);
+                }
+            } else if (v instanceof List<?> subList) {
+                if (subList.isEmpty()) {
+                    sb.append(prefix).append(k).append(": []\n");
+                } else {
+                    sb.append(prefix).append(k).append(":\n");
+                    for (Object sub : subList) {
+                        if (sub instanceof Map<?, ?> subMap) {
+                            dumpYamlListMapItem(sb, (Map<String, Object>) subMap, listIndent + 4);
+                        } else {
+                            sb.append(contPad).append("  - ").append(formatYamlScalar(sub)).append("\n");
+                        }
+                    }
+                }
+            } else {
+                sb.append(prefix).append(k).append(": ").append(formatYamlScalar(v)).append("\n");
             }
         }
     }
@@ -353,14 +544,14 @@ public class AgentConfigInitializer {
         return yamlQuote(String.valueOf(val));
     }
 
-    private static Map<String, String> buildEnvVars(InitParams p, String effectiveServiceName) {
+    private static Map<String, String> buildEnvVars(InitParams p, boolean effectiveServiceMode, String effectiveServiceName) {
         Map<String, String> vars = new LinkedHashMap<>();
         putIfNotBlank(vars, "AGENT_JWT_TOKEN", p.jwtToken());
         putIfNotBlank(vars, "WONDER_REPO_PASSWORD", p.repoPassword());
         putIfNotBlank(vars, "DB_URL", p.dbUrl());
         putIfNotBlank(vars, "DB_USERNAME", p.dbUsername());
         putIfNotBlank(vars, "DB_PASSWORD", p.dbPassword());
-        vars.put("WILDFLY_SERVICE_MODE", String.valueOf(p.serviceMode()));
+        vars.put("WILDFLY_SERVICE_MODE", String.valueOf(effectiveServiceMode));
         putIfNotBlank(vars, "WILDFLY_SERVICE_NAME", effectiveServiceName);
         return vars;
     }
