@@ -5,6 +5,11 @@ agent:
   home: "${user.dir}/wonderagent-data" # raiz de logs, downloads e wildfly padrão
   central-url: "${CENTRAL_URL:https://deploy.wonder.com.br}"
   jwt-token: "${AGENT_JWT_TOKEN:}"
+  ui:
+    enabled: "${AGENT_UI_ENABLED:true}"
+    port: "${AGENT_UI_PORT:9898}"
+  self-update:
+    enabled: "${AGENT_SELF_UPDATE_ENABLED:true}"
 
 "%dev":
   agent:
@@ -25,18 +30,6 @@ quarkus:
     central-api:
       connect-timeout: 10000
       read-timeout: 30000
-
-db:
-  # Conexão Oracle para leitura de gerenciador.id_versaodb.
-  # Configurar em C:\ProgramData\WonderAgent\.env:
-  #   DB_URL=jdbc:oracle:thin:@//localhost:1521/ORCL
-  #   DB_USERNAME=usuario
-  #   DB_PASSWORD=senha
-  url: "${DB_URL:}"
-  username: "${DB_USERNAME:}"
-  password: "${DB_PASSWORD:}"
-
-
   log:
     level: INFO
     console:
@@ -51,6 +44,16 @@ db:
     category:
       "ora.jdb.dri.res.InstalledProviders":
         level: ERROR
+
+db:
+  # Conexão Oracle para leitura de gerenciador.id_versaodb.
+  # Configurar em C:\ProgramData\WonderAgent\.env:
+  #   DB_URL=jdbc:oracle:thin:@//localhost:1521/ORCL
+  #   DB_USERNAME=usuario
+  #   DB_PASSWORD=senha
+  url: "${DB_URL:}"
+  username: "${DB_USERNAME:}"
+  password: "${DB_PASSWORD:}"
 
 driver:
   type: "wildfly"                   # tipo de driver: wildfly, quarkus, proxy
@@ -67,10 +70,11 @@ driver:
     # Tempo total máximo de espera ≈ retries × (timeout + 10s)
     health-check-timeout-seconds: 10
     health-check-retries: 6
-    # false (padrão): inicia/para via standalone.sh e jboss-cli.sh diretamente (dev/teste)
-    # true (produção): delega ao serviço do SO — systemctl no Linux, sc no Windows
+    # false (padrão): inicia/para via standalone.sh / standalone.bat diretamente (dev/teste)
+    # true (produção): delega ao serviço do SO — systemctl no Linux, WinSW/sc no Windows
     # Configurar em .env: WILDFLY_SERVICE_MODE=true
     service-mode: "${WILDFLY_SERVICE_MODE:false}"
+    service-name: "${WILDFLY_SERVICE_NAME:WildFly}"
 
 download:
   temp-dir: "${agent.home}/downloads"

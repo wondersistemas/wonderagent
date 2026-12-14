@@ -72,6 +72,9 @@ public class WildflyDriver implements RuntimeDriver {
     @ConfigProperty(name = "driver.wildfly.service-mode", defaultValue = "false")
     boolean serviceMode;
 
+    @ConfigProperty(name = "driver.wildfly.service-name", defaultValue = "WildFly")
+    String serviceName = "WildFly";
+
     @Override
     public String getRuntimeType() {
         return "wildfly";
@@ -140,6 +143,7 @@ public class WildflyDriver implements RuntimeDriver {
         Instant start = Instant.now();
         try {
             Path target = Path.of(deployPath, artifactName);
+            warnAboutForeignDeployments();
             backupCurrentVersion(target);
 
             Files.copy(artifact.localFile(), target, StandardCopyOption.REPLACE_EXISTING);
@@ -180,9 +184,10 @@ public class WildflyDriver implements RuntimeDriver {
         try {
             ProcessBuilder pb;
             if (serviceMode) {
+                String svc = effectiveServiceName();
                 pb = isLinux()
-                        ? new ProcessBuilder("systemctl", "start", "wildfly")
-                        : new ProcessBuilder("sc", "start", "WildFly");
+                        ? new ProcessBuilder("systemctl", "start", svc.toLowerCase())
+                        : new ProcessBuilder("sc", "start", svc);
             } else if (isLinux()) {
                 String envExports = buildEnvExports();
                 pb = new ProcessBuilder("bash", "-c",
@@ -198,9 +203,16 @@ public class WildflyDriver implements RuntimeDriver {
                 pb.redirectError(ProcessBuilder.Redirect.DISCARD);
             }
             pb.directory(Path.of(wildflyHome).toFile()).start();
+            Instant waitStart = Instant.now();
             boolean started = waitForState(RuntimeState.RUNNING, startTimeoutSeconds);
             if (!started) {
-                log.error("WildFly não atingiu estado RUNNING em {}s — estado atual: {}", startTimeoutSeconds, detectState());
+                // Elapsed real, não o timeout configurado: waitForState também aborta antes do prazo
+                // ao detectar estado terminal (STOPPED/PARTIAL), e "em 300s" mascarava esse caso.
+                long elapsed = Duration.between(waitStart, Instant.now()).toSeconds();
+                RuntimeState current = detectState();
+                log.error("WildFly não atingiu estado RUNNING após {}s (timeout configurado={}s) — estado atual: {}",
+                        elapsed, startTimeoutSeconds, current);
+                if (current == RuntimeState.PARTIAL) logDeploymentFailure();
             }
             return started;
         } catch (IOException e) {
@@ -214,9 +226,10 @@ public class WildflyDriver implements RuntimeDriver {
         log.info("Parando WildFly (timeout={}s, serviceMode={})", stopTimeoutSeconds, serviceMode);
         try {
             if (serviceMode) {
+                String svc = effectiveServiceName();
                 ProcessBuilder pb = isLinux()
-                        ? new ProcessBuilder("systemctl", "stop", "wildfly")
-                        : new ProcessBuilder("sc", "stop", "WildFly");
+                        ? new ProcessBuilder("systemctl", "stop", svc.toLowerCase())
+                        : new ProcessBuilder("sc", "stop", svc);
                 pb.start().waitFor();
             } else {
                 shutdownViaManagementApi();
@@ -237,8 +250,8 @@ public class WildflyDriver implements RuntimeDriver {
         OptionalLong pid = findWildflyPid();
         if (pid.isEmpty()) {
             // ProcessHandle.allProcesses() pode não enxergar a command line no Windows —
-            // fallback via wmic para encontrar o PID pelo path do jboss-modules.jar.
-            pid = findWildflyPidViaWmic();
+            // fallback via PowerShell CIM (e wmic em versões antigas) para encontrar o PID.
+            pid = findWildflyPidOnWindows();
         }
         if (pid.isPresent()) {
             log.warn("forceKill: matando processo WildFly PID={}", pid.getAsLong());
@@ -263,32 +276,101 @@ public class WildflyDriver implements RuntimeDriver {
         }
     }
 
-    // Usa wmic para encontrar o PID do java.exe que carrega jboss-modules.jar deste wildflyHome.
-    // Necessário porque ProcessHandle.allProcesses() não consegue ler commandLine() no Windows
-    // quando rodando como Native Image ou sem privilégios suficientes.
-    private OptionalLong findWildflyPidViaWmic() {
-        if (!isLinux()) {
-            try {
-                String home = Path.of(wildflyHome).toAbsolutePath().toString().replace("\\", "\\\\");
-                String filter = "commandline like '%jboss-modules%' and commandline like '%" + home + "%'";
-                Process p = new ProcessBuilder("wmic", "process", "where", filter, "get", "ProcessId", "/VALUE")
-                        .start();
-                String out = new String(p.getInputStream().readAllBytes()).trim();
-                p.waitFor();
-                for (String line : out.split("[\\r\\n]+")) {
-                    if (line.startsWith("ProcessId=")) {
-                        String val = line.substring("ProcessId=".length()).trim();
-                        if (!val.isBlank()) {
-                            log.debug("findWildflyPidViaWmic: PID={}", val);
-                            return OptionalLong.of(Long.parseLong(val));
-                        }
-                    }
+    /**
+     * Localiza o PID do processo WildFly no Windows quando ProcessHandle.allProcesses()
+     * não consegue ler commandLine() (comum em Native Image ou sem privilégios elevados).
+     *
+     * Usa PowerShell CIM (Get-CimInstance Win32_Process), compatível com Windows Server 2012+
+     * até Windows Server 2025 / Windows 11 24H2 (onde wmic foi removido).
+     * Mantém fallback para wmic caso PowerShell falhe em ambientes legados.
+     */
+    private OptionalLong findWildflyPidOnWindows() {
+        if (isLinux()) return OptionalLong.empty();
+        OptionalLong cimPid = findWildflyPidViaCim();
+        if (cimPid.isPresent()) return cimPid;
+        return findWildflyPidViaWmic();
+    }
+
+    private OptionalLong findWildflyPidViaCim() {
+        try {
+            String psCommand = buildCimPidCommand(jbossModulesJarPath());
+            Process p = new ProcessBuilder("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", psCommand)
+                    .redirectErrorStream(true)
+                    .start();
+            String out = new String(p.getInputStream().readAllBytes()).trim();
+            int rc = p.waitFor();
+            if (rc != 0) {
+                log.debug("findWildflyPidViaCim retornou código {}: {}", rc, out);
+                return OptionalLong.empty();
+            }
+            OptionalLong parsed = parseFirstPidLine(out);
+            parsed.ifPresent(pid -> log.debug("findWildflyPidViaCim: PID={}", pid));
+            return parsed;
+        } catch (Exception e) {
+            log.debug("findWildflyPidViaCim falhou: {}", e.getMessage());
+            return OptionalLong.empty();
+        }
+    }
+
+    static String buildCimPidCommand(String jbossModulesJarAbsPath) {
+        // Escapa aspas simples para string literal do PowerShell (' -> '').
+        // Filtra apenas java.exe/javaw.exe (evita self-match no powershell.exe) e exige o caminho
+        // completo até jboss-modules.jar (evita falso positivo entre prefixos como wildfly vs wildfly-homolog).
+        String escaped = jbossModulesJarAbsPath.replace("'", "''");
+        return "$jar = '" + escaped + "'; "
+                + "Get-CimInstance Win32_Process -Filter \"Name = 'java.exe' OR Name = 'javaw.exe'\" | "
+                + "Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($jar, [StringComparison]::OrdinalIgnoreCase) -ge 0 } | "
+                + "Select-Object -First 1 -ExpandProperty ProcessId";
+    }
+
+    static OptionalLong parseFirstPidLine(String output) {
+        if (output == null || output.isBlank()) return OptionalLong.empty();
+        for (String line : output.split("[\\r\\n]+")) {
+            String trimmed = line.trim();
+            if (trimmed.matches("\\d+")) {
+                return OptionalLong.of(Long.parseLong(trimmed));
+            }
+            if (trimmed.startsWith("ProcessId=")) {
+                String val = trimmed.substring("ProcessId=".length()).trim();
+                if (val.matches("\\d+")) {
+                    return OptionalLong.of(Long.parseLong(val));
                 }
-            } catch (Exception e) {
-                log.debug("findWildflyPidViaWmic falhou: {}", e.getMessage());
             }
         }
         return OptionalLong.empty();
+    }
+
+    // Fallback legado via wmic (Windows Server 2012/2016/2019 caso PowerShell falhe).
+    private OptionalLong findWildflyPidViaWmic() {
+        try {
+            String jar = jbossModulesJarPath().replace("\\", "\\\\");
+            String filter = "name='java.exe' and commandline like '%" + jar + "%'";
+            Process p = new ProcessBuilder("wmic", "process", "where", filter, "get", "ProcessId", "/VALUE")
+                    .start();
+            String out = new String(p.getInputStream().readAllBytes()).trim();
+            p.waitFor();
+            OptionalLong parsed = parseFirstPidLine(out);
+            parsed.ifPresent(pid -> log.debug("findWildflyPidViaWmic: PID={}", pid));
+            return parsed;
+        } catch (Exception e) {
+            log.debug("findWildflyPidViaWmic falhou: {}", e.getMessage());
+        }
+        return OptionalLong.empty();
+    }
+
+    String jbossModulesJarPath() {
+        return Path.of(wildflyHome).toAbsolutePath().normalize().resolve("jboss-modules.jar").toString();
+    }
+
+    static boolean matchesWildflyCommandLine(String commandLine, String jbossModulesJarPath, boolean ignoreCase) {
+        if (commandLine == null || jbossModulesJarPath == null) return false;
+        return ignoreCase
+                ? commandLine.toLowerCase(java.util.Locale.ROOT).contains(jbossModulesJarPath.toLowerCase(java.util.Locale.ROOT))
+                : commandLine.contains(jbossModulesJarPath);
+    }
+
+    private String effectiveServiceName() {
+        return (serviceName != null && !serviceName.isBlank()) ? serviceName : "WildFly";
     }
 
     private void killViaTaskkill(long pid) {
@@ -431,14 +513,16 @@ public class WildflyDriver implements RuntimeDriver {
 
     /**
      * Localiza o PID do processo WildFly desta instalação específica.
-     * Filtra por processos cujo commandLine contém "jboss-modules" E o caminho do wildflyHome,
-     * evitando afetar outras instâncias Java ou outros WildFly na mesma máquina.
+     * Filtra por processos cujo commandLine contém o caminho completo até
+     * {@code {wildflyHome}/jboss-modules.jar}, evitando afetar outros processos Java
+     * ou instâncias WildFly em diretórios com prefixo parecido.
      */
     OptionalLong findWildflyPid() {
-        String home = Path.of(wildflyHome).toAbsolutePath().toString();
+        String jarPath = jbossModulesJarPath();
+        boolean ignoreCase = !isLinux();
         return ProcessHandle.allProcesses()
                 .filter(p -> p.info().commandLine()
-                        .map(cmd -> cmd.contains("jboss-modules") && cmd.contains(home))
+                        .map(cmd -> matchesWildflyCommandLine(cmd, jarPath, ignoreCase))
                         .orElse(false))
                 .mapToLong(ProcessHandle::pid)
                 .findFirst();
@@ -446,7 +530,7 @@ public class WildflyDriver implements RuntimeDriver {
 
     protected boolean isProcessAlive() {
         if (findWildflyPid().isPresent()) return true;
-        return findWildflyPidViaWmic().isPresent();
+        return findWildflyPidOnWindows().isPresent();
     }
 
     private boolean isManagementPortOpen() {
@@ -594,6 +678,52 @@ public class WildflyDriver implements RuntimeDriver {
         } catch (Exception e) {
             log.debug("queryDeploymentStatus falhou: {}", e.getMessage());
             return DeploymentScanResult.notReady();
+        }
+    }
+
+    /**
+     * Loga o motivo do deployment ter falhado, lido do marcador {artifactName}.failed que o
+     * deployment scanner escreve. Sem isso o PARTIAL não diz nada sobre a causa.
+     */
+    private void logDeploymentFailure() {
+        Path failed = Path.of(deployPath, artifactName + ".failed");
+        try {
+            if (Files.exists(failed)) {
+                log.error("Deployment {} falhou — conteúdo de {}:\n{}",
+                        artifactName, failed.getFileName(), Files.readString(failed).trim());
+            }
+        } catch (IOException e) {
+            log.debug("Não foi possível ler {}: {}", failed, e.getMessage());
+        }
+        warnAboutForeignDeployments();
+    }
+
+    /**
+     * Avisa sobre outros artefatos no diretório de deployments além do gerenciado pelo agente.
+     * Cenário real: instalação anterior feita à mão deixou wnfe-war-<versão>.war; o scanner sobe
+     * os dois e o segundo falha com DuplicateServiceException na persistence unit — o WAR do
+     * agente fica sempre FAILED e o estado, PARTIAL.
+     */
+    private void warnAboutForeignDeployments() {
+        try (var entries = Files.list(Path.of(deployPath))) {
+            var foreign = entries
+                    .map(f -> f.getFileName().toString())
+                    .filter(n -> {
+                        String lower = n.toLowerCase();
+                        return (lower.endsWith(".war") || lower.endsWith(".ear") || lower.endsWith(".jar"))
+                                && !n.equals(artifactName)
+                                && !n.startsWith(artifactName + ".backup-");
+                    })
+                    .sorted()
+                    .toList();
+            if (!foreign.isEmpty()) {
+                log.error("Outros artefatos presentes em {}: {} — o deployment scanner sobe todos, "
+                                + "e um segundo deploy da mesma aplicação falha com DuplicateServiceException. "
+                                + "Remova-os (junto com os marcadores .deployed/.failed) e reinicie o WildFly.",
+                        deployPath, String.join(", ", foreign));
+            }
+        } catch (IOException e) {
+            log.debug("Não foi possível listar {}: {}", deployPath, e.getMessage());
         }
     }
 

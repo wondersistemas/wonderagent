@@ -10,8 +10,22 @@ public record DesiredState(
     String warUrl,          // URL completa do WAR no Reposilite
     String runtimeType,
     String wildflyVersion,  // null = não gerenciar WildFly; não-null = versão desejada
-    DeployConfig deployConfig
+    DeployConfig deployConfig,
+    String agentVersion,    // null = não gerenciar auto-update do agente
+    String agentUrl,        // URL do novo executável wonderagent.exe
+    String agentSha256      // opcional: SHA-256 esperado do novo executável
 ) {
+    /** Construtor de compatibilidade para chamadas sem campos de auto-update do agente. */
+    public DesiredState(
+            String artifactId,
+            String version,
+            String warUrl,
+            String runtimeType,
+            String wildflyVersion,
+            DeployConfig deployConfig) {
+        this(artifactId, version, warUrl, runtimeType, wildflyVersion, deployConfig, null, null, null);
+    }
+
     public record DeployConfig(
         String deployPath,
         String healthCheckUrl,

@@ -72,6 +72,43 @@ resolvia o travamento — a causa era o pipe, não o tempo de boot.
 > wonderagent.exe check
 ```
 
+### PARTIAL logo após o start — WAR antigo de instalação manual no deployments
+
+**Sintoma**: `start()` falha poucos segundos após o WildFly terminar o boot, com
+`waitForState: estado terminal PARTIAL detectado enquanto aguardava RUNNING`. O
+`server.log` mostra o servidor `started (with errors)` normalmente e o WildFly
+continua rodando depois que o agente sai — ou seja, não é travamento nem timeout
+real (o log do agente mostra o elapsed real, bem menor que
+`driver.wildfly.start-timeout-seconds`).
+
+**Causa raiz**: o diretório `standalone/deployments` contém, além do `wnfe.war`
+gerenciado pelo agente, um WAR de uma instalação manual anterior (ex:
+`wnfe-war-2.999.war` com seu marcador `.deployed`). O deployment scanner sobe os
+dois. A segunda cópia da mesma aplicação não consegue registrar a persistence
+unit e falha:
+
+```
+WFLYCTL0013: Operation ("deploy") failed - address: ([("deployment" => "wnfe.war")])
+  WFLYJPA0038: Failed to add persistence unit service for com.wonder.wnfe
+  Caused by: DuplicateServiceException: Service jboss.naming.context.java.wnfe-EntityManagerFactory is already registered
+```
+
+O scanner grava `wnfe.war.failed`, `status` da deployment fica `FAILED`, e
+`detectState()` retorna `PARTIAL` corretamente.
+
+**Ação**: remover o artefato antigo e seus marcadores, depois reiniciar:
+
+```
+> del standalone\deployments\wnfe-war-*.war
+> del standalone\deployments\wnfe-war-*.war.deployed
+> del standalone\deployments\wnfe.war.failed
+> wonderagent.exe check
+```
+
+O agente detecta e loga essa situação: `deploy()` e o erro de start listam os
+artefatos estranhos encontrados em `deploy-path`, e ao terminar em `PARTIAL` o
+conteúdo de `{artifact-name}.failed` é impresso no log do agente.
+
 ### DEPLOY_FAILED
 
 **Sintoma**: log mostra `Deploy concluído com falha` ou status no servidor central é FAILURE

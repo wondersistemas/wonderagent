@@ -1,16 +1,23 @@
 package br.com.wonder.agent.cli.command;
 
+import br.com.wonder.agent.core.config.AgentConfigInitializer;
 import br.com.wonder.agent.core.poll.AgentOrchestrator;
 import br.com.wonder.agent.core.provision.WildflyProvisioner;
+import br.com.wonder.agent.core.service.WinSwServiceManager;
+import br.com.wonder.agent.core.update.AgentSelfUpdater;
 import br.com.wonder.agent.model.deploy.HealthStatus;
 import br.com.wonder.agent.model.driver.RuntimeDriver;
 import br.com.wonder.agent.model.state.RuntimeState;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+
+import java.nio.file.Path;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.ArgumentMatchers.any;
@@ -78,21 +85,85 @@ class WonderAgentCommandTest {
 
     @Nested
     class InstallCommandTest {
+        @Mock WinSwServiceManager serviceManager;
         @InjectMocks WonderAgentCommand.InstallCommand command;
 
         @Test
-        void run_comNssmAusente_naoPropagaExcecao() {
+        void run_comWinswAusente_naoPropagaExcecao() {
+            when(serviceManager.resolveWinswBinary(any(), any())).thenReturn(Optional.empty());
             assertThatCode(() -> command.run()).doesNotThrowAnyException();
+        }
+
+        @Test
+        void run_comWinswPresenteEWithWildfly_instalaAmbosServicos() throws Exception {
+            Path fakeWinsw = Path.of("/tmp/winsw.exe");
+            when(serviceManager.resolveWinswBinary(any(), any())).thenReturn(Optional.of(fakeWinsw));
+            command.withWildfly = true;
+            command.startAfterInstall = true;
+
+            command.run();
+
+            verify(serviceManager).installAgentService(any(), any(), eq(fakeWinsw), eq(true));
+            verify(serviceManager).installWildflyService(any(), eq("WildFly"), any(), eq(fakeWinsw), eq(false));
         }
     }
 
     @Nested
     class UninstallCommandTest {
+        @Mock WinSwServiceManager serviceManager;
         @InjectMocks WonderAgentCommand.UninstallCommand command;
 
         @Test
-        void run_comNssmAusente_naoPropagaExcecao() {
+        void run_comErroNoServiceManager_naoPropagaExcecao() throws Exception {
+            doThrow(new WinSwServiceManager.ServiceException("erro", null))
+                    .when(serviceManager).uninstallAgentService(any());
             assertThatCode(() -> command.run()).doesNotThrowAnyException();
+        }
+
+        @Test
+        void run_comWithWildfly_removeAmbosServicos() throws Exception {
+            command.withWildfly = true;
+            command.run();
+            verify(serviceManager).uninstallAgentService(any());
+            verify(serviceManager).uninstallWildflyService(any(), eq("WildFly"));
+        }
+    }
+
+    @Nested
+    class InitCommandTest {
+        @Mock AgentConfigInitializer initializer;
+        @InjectMocks WonderAgentCommand.InitCommand command;
+
+        @Test
+        void run_nonInteractive_delegaAoInitializer(@TempDir Path tempDir) throws Exception {
+            command.nonInteractive = true;
+            command.targetDir = tempDir.toString();
+            command.clientId = "cli-01";
+            when(initializer.writeConfiguration(any()))
+                    .thenReturn(new AgentConfigInitializer.InitResult(
+                            tempDir.resolve("application.yaml"), tempDir.resolve(".env")));
+
+            command.run();
+
+            verify(initializer).writeConfiguration(any());
+        }
+    }
+
+    @Nested
+    class SelfUpdateCommandTest {
+        @Mock AgentSelfUpdater selfUpdater;
+        @InjectMocks WonderAgentCommand.SelfUpdateCommand command;
+
+        @Test
+        void run_delegaAoSelfUpdater() throws Exception {
+            command.url = "https://repo/wonderagent-2.0.exe";
+            command.version = "2.0.0";
+            when(selfUpdater.applyUpdate(eq("2.0.0"), eq("https://repo/wonderagent-2.0.exe"), isNull(), isNull(), any()))
+                    .thenReturn(true);
+
+            command.run();
+
+            verify(selfUpdater).applyUpdate(eq("2.0.0"), eq("https://repo/wonderagent-2.0.exe"), isNull(), isNull(), any());
         }
     }
 

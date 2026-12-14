@@ -1,23 +1,30 @@
 package br.com.wonder.agent.cli.command;
 
+import br.com.wonder.agent.core.config.AgentConfigInitializer;
 import br.com.wonder.agent.core.db.DatabaseVersionReader;
 import br.com.wonder.agent.core.poll.AgentOrchestrator;
 import br.com.wonder.agent.core.provision.WildflyProvisioner;
+import br.com.wonder.agent.core.service.WinSwServiceManager;
+import br.com.wonder.agent.core.ui.LocalWebUiServer;
+import br.com.wonder.agent.core.update.AgentSelfUpdater;
 import br.com.wonder.agent.model.deploy.Artifact;
 import br.com.wonder.agent.model.driver.RuntimeDriver;
 import br.com.wonder.agent.model.state.RuntimeState;
 import io.quarkus.arc.Unremovable;
 import io.quarkus.picocli.runtime.annotations.TopCommand;
-import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.enterprise.context.Dependent;
 import jakarta.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.eclipse.microprofile.config.ConfigProvider;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 import picocli.CommandLine.*;
 
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 
 /**
@@ -28,7 +35,7 @@ import java.util.concurrent.CountDownLatch;
  */
 @Slf4j
 @TopCommand
-@ApplicationScoped
+@Dependent
 @Command(
     name = "wonderagent",
     mixinStandardHelpOptions = true,
@@ -40,8 +47,11 @@ import java.util.concurrent.CountDownLatch;
         WonderAgentCommand.VerifAtualizacaoCommand.class,
         WonderAgentCommand.DownloadCommand.class,
         WonderAgentCommand.DeployCommand.class,
+        WonderAgentCommand.InitCommand.class,
         WonderAgentCommand.InstallCommand.class,
         WonderAgentCommand.UninstallCommand.class,
+        WonderAgentCommand.UiCommand.class,
+        WonderAgentCommand.SelfUpdateCommand.class,
         WonderAgentCommand.ConfigCommand.class,
         WonderAgentCommand.DbVersionCommand.class,
         WonderAgentCommand.DownloadServerCommand.class,
@@ -54,6 +64,7 @@ import java.util.concurrent.CountDownLatch;
 public class WonderAgentCommand implements Runnable {
 
     @Inject AgentOrchestrator orchestrator;
+    @Inject LocalWebUiServer localWebUiServer;
 
     @Option(names = "--trace", description = "Ativa log no nível TRACE para diagnóstico detalhado",
             hidden = true) // lido em Main.run() antes do CDI — mantido aqui só para o parser aceitar o arg
@@ -62,6 +73,9 @@ public class WonderAgentCommand implements Runnable {
     @Override
     public void run() {
         log.info("Iniciando WonderAgent em modo serviço");
+        if (localWebUiServer != null) {
+            localWebUiServer.startIfEnabled();
+        }
         orchestrator.startServiceMode();
         orchestrator.startScheduler();
         // Bloqueia a thread main até Ctrl+C / shutdown do serviço Windows
@@ -90,7 +104,7 @@ public class WonderAgentCommand implements Runnable {
     }
 
     @Unremovable
-    @ApplicationScoped
+    @Dependent
     @Command(name = "status", mixinStandardHelpOptions = true,
              description = "Mostra estado atual do runtime e versão instalada")
     static class StatusCommand implements Runnable {
@@ -107,7 +121,7 @@ public class WonderAgentCommand implements Runnable {
     }
 
     @Unremovable
-    @ApplicationScoped
+    @Dependent
     @Command(name = "detect", mixinStandardHelpOptions = true,
              description = "Detecta e imprime o estado do runtime sem agir")
     static class DetectCommand implements Runnable {
@@ -120,7 +134,7 @@ public class WonderAgentCommand implements Runnable {
     }
 
     @Unremovable
-    @ApplicationScoped
+    @Dependent
     @Command(name = "verif_atualizacao", mixinStandardHelpOptions = true,
              description = "Executa um ciclo de poll único: verifica e aplica se necessário")
     static class VerifAtualizacaoCommand implements Runnable {
@@ -135,7 +149,7 @@ public class WonderAgentCommand implements Runnable {
     }
 
     @Unremovable
-    @ApplicationScoped
+    @Dependent
     @Command(name = "download", mixinStandardHelpOptions = true,
              description = "Consulta o servidor central e baixa nova versão se disponível (sem fazer deploy)")
     static class DownloadCommand implements Runnable {
@@ -150,7 +164,7 @@ public class WonderAgentCommand implements Runnable {
     }
 
     @Unremovable
-    @ApplicationScoped
+    @Dependent
     @Command(name = "deploy", mixinStandardHelpOptions = true,
              description = "Faz deploy do artefato já baixado pelo comando download")
     static class DeployCommand implements Runnable {
@@ -213,76 +227,263 @@ public class WonderAgentCommand implements Runnable {
     }
 
     @Unremovable
-    @ApplicationScoped
-    @Command(name = "install", mixinStandardHelpOptions = true,
-             description = "Registra wonderagent como serviço Windows via NSSM")
-    static class InstallCommand implements Runnable {
+    @Dependent
+    @Command(name = "init", mixinStandardHelpOptions = true,
+             description = "Assistente de configuração inicial: gera application.yaml e .env (interativo ou --non-interactive)")
+    static class InitCommand implements Runnable {
 
-        @Parameters(index = "0", description = "Caminho completo para o wonderagent.exe",
-                    defaultValue = "C:\\ProgramData\\WonderAgent\\wonderagent.exe")
-        String exePath;
+        @Inject AgentConfigInitializer initializer;
 
-        @Option(names = "--nssm", description = "Caminho para nssm.exe", defaultValue = "nssm")
-        String nssmPath;
+        @Option(names = "--dir", description = "Diretório de configuração do agente",
+                defaultValue = "C:\\ProgramData\\WonderAgent")
+        String targetDir;
+
+        @Option(names = "--non-interactive", description = "Não solicita entrada no console (uso em instaladores/scripts)")
+        boolean nonInteractive;
+
+        @Option(names = "--client-id", description = "Identificador único da instalação (clientId)")
+        String clientId;
+
+        @Option(names = "--central-url", description = "URL do servidor central",
+                defaultValue = "https://deploy.wonder.com.br")
+        String centralUrl;
+
+        @Option(names = "--jwt-token", description = "Token JWT do agente (ou variável INIT_JWT_TOKEN)")
+        String jwtToken;
+
+        @Option(names = "--poll-interval", description = "Intervalo de poll ISO-8601 (ex: PT300S)",
+                defaultValue = "PT300S")
+        String pollInterval;
+
+        @Option(names = "--repo-url", description = "URL base do Reposilite",
+                defaultValue = "http://192.168.0.86:8082")
+        String repoUrl;
+
+        @Option(names = "--repo-user", description = "Usuário do Reposilite",
+                defaultValue = "wnfe-deploy")
+        String repoUser;
+
+        @Option(names = "--repo-password", description = "Senha do Reposilite (ou variável INIT_REPO_PASSWORD)")
+        String repoPassword;
+
+        @Option(names = "--artifact-name", description = "Nome do arquivo WAR no WildFly",
+                defaultValue = "wnfe.war")
+        String artifactName;
+
+        @Option(names = "--health-url", description = "URL de health-check da aplicação",
+                defaultValue = "http://localhost:8080/probusweb/seam/resource/probusrest/health")
+        String healthCheckUrl;
+
+        @Option(names = "--wildfly-home", description = "Caminho customizado do WildFly (padrão: {agent.home}/wildfly)")
+        String wildflyHome;
+
+        @Option(names = "--service-mode", description = "Gerenciar WildFly como serviço Windows (true/false)",
+                defaultValue = "true")
+        boolean serviceMode;
+
+        @Option(names = "--wildfly-service-name", description = "Nome do serviço Windows do WildFly",
+                defaultValue = "WildFly")
+        String wildflyServiceName;
+
+        @Option(names = "--db-url", description = "URL JDBC Oracle (opcional)")
+        String dbUrl;
+
+        @Option(names = "--db-user", description = "Usuário Oracle (opcional)")
+        String dbUser;
+
+        @Option(names = "--db-password", description = "Senha Oracle (ou variável INIT_DB_PASSWORD)")
+        String dbPassword;
+
+        @Option(names = "--ui-enabled", description = "Habilitar painel web local em 127.0.0.1",
+                defaultValue = "true")
+        boolean uiEnabled;
+
+        @Option(names = "--ui-port", description = "Porta do painel web local",
+                defaultValue = "9898")
+        int uiPort;
+
+        @Option(names = "--self-update", description = "Habilitar auto-update do agente",
+                defaultValue = "true")
+        boolean selfUpdateEnabled;
 
         @Override
         public void run() {
             try {
-                log.info("Instalando serviço Windows via NSSM: {}", exePath);
-                Process install = new ProcessBuilder(nssmPath, "install", "WonderAgent", exePath)
-                        .inheritIO()
-                        .start();
-                int rc = install.waitFor();
-                if (rc != 0) {
-                    System.err.println("NSSM retornou código " + rc + " — verifique permissões de administrador.");
+                // Aceita segredos via variável de ambiente para evitar exposição na linha de comando
+                String resolvedJwt = firstNonBlank(jwtToken, System.getenv("INIT_JWT_TOKEN"), System.getenv("AGENT_JWT_TOKEN"));
+                String resolvedRepoPass = firstNonBlank(repoPassword, System.getenv("INIT_REPO_PASSWORD"), System.getenv("WONDER_REPO_PASSWORD"));
+                String resolvedDbPass = firstNonBlank(dbPassword, System.getenv("INIT_DB_PASSWORD"), System.getenv("DB_PASSWORD"));
+
+                if (!nonInteractive) {
+                    BufferedReader reader = new BufferedReader(new InputStreamReader(System.in));
+                    System.out.println("=== Assistente de Configuração do WonderAgent ===");
+                    targetDir = prompt(reader, "Diretório de instalação", targetDir);
+                    clientId = prompt(reader, "Client ID (recebido da Wonder)", firstNonBlank(clientId, "CONFIGURE-ME"));
+                    centralUrl = prompt(reader, "URL do Servidor Central", centralUrl);
+                    resolvedJwt = prompt(reader, "Token JWT do agente", firstNonBlank(resolvedJwt, ""));
+                    pollInterval = prompt(reader, "Intervalo de poll (ISO-8601)", pollInterval);
+                    repoUrl = prompt(reader, "URL do Reposilite", repoUrl);
+                    repoUser = prompt(reader, "Usuário do Reposilite", repoUser);
+                    resolvedRepoPass = prompt(reader, "Senha do Reposilite", firstNonBlank(resolvedRepoPass, ""));
+                    artifactName = prompt(reader, "Nome do WAR", artifactName);
+                    healthCheckUrl = prompt(reader, "URL de Health Check", healthCheckUrl);
+                    serviceMode = Boolean.parseBoolean(prompt(reader, "Gerenciar WildFly como serviço Windows? (true/false)", String.valueOf(serviceMode)));
+                    dbUrl = prompt(reader, "JDBC URL do Oracle (vazio para ignorar)", firstNonBlank(dbUrl, ""));
+                    if (dbUrl != null && !dbUrl.isBlank()) {
+                        dbUser = prompt(reader, "Usuário Oracle", firstNonBlank(dbUser, ""));
+                        resolvedDbPass = prompt(reader, "Senha Oracle", firstNonBlank(resolvedDbPass, ""));
+                    }
+                    uiEnabled = Boolean.parseBoolean(prompt(reader, "Habilitar painel web local em 127.0.0.1:" + uiPort + "? (true/false)", String.valueOf(uiEnabled)));
+                }
+
+                var params = new AgentConfigInitializer.InitParams(
+                        Path.of(targetDir),
+                        clientId,
+                        centralUrl,
+                        resolvedJwt,
+                        pollInterval,
+                        repoUrl,
+                        repoUser,
+                        resolvedRepoPass,
+                        artifactName,
+                        healthCheckUrl,
+                        wildflyHome,
+                        serviceMode,
+                        wildflyServiceName,
+                        dbUrl,
+                        dbUser,
+                        resolvedDbPass,
+                        uiEnabled,
+                        uiPort,
+                        selfUpdateEnabled
+                );
+
+                var result = initializer.writeConfiguration(params);
+                System.out.println("Configuração criada com sucesso:");
+                System.out.println("  application.yaml: " + result.yamlPath());
+                System.out.println("  .env:             " + result.envPath());
+            } catch (Exception e) {
+                System.err.println("ERRO ao gerar configuração: " + e.getMessage());
+                log.error("Falha no comando init", e);
+            }
+        }
+
+        private static String prompt(BufferedReader reader, String label, String defaultValue) throws IOException {
+            String suffix = (defaultValue != null && !defaultValue.isBlank()) ? " [" + defaultValue + "]" : "";
+            System.out.print(label + suffix + ": ");
+            System.out.flush();
+            String line = reader.readLine();
+            if (line == null || line.isBlank()) return defaultValue;
+            return line.trim();
+        }
+
+        private static String firstNonBlank(String... values) {
+            for (String v : values) {
+                if (v != null && !v.isBlank()) return v;
+            }
+            return null;
+        }
+    }
+
+    @Unremovable
+    @Dependent
+    @Command(name = "install", mixinStandardHelpOptions = true,
+             description = "Registra WonderAgent (e opcionalmente WildFly) como serviço Windows via WinSW")
+    static class InstallCommand implements Runnable {
+
+        @Inject WinSwServiceManager serviceManager;
+
+        @Parameters(index = "0", description = "Caminho completo para o wonderagent.exe",
+                    defaultValue = "C:\\ProgramData\\WonderAgent\\wonderagent.exe")
+        String exePath = "C:\\ProgramData\\WonderAgent\\wonderagent.exe";
+
+        @Option(names = "--winsw", description = "Caminho para winsw.exe (padrão: procura no diretório do agente ou PATH)")
+        String winswPath;
+
+        @Option(names = "--work-dir", description = "Diretório de trabalho do serviço (padrão: pasta do wonderagent.exe)")
+        String workDir;
+
+        @Option(names = "--with-wildfly", description = "Também registra o WildFly como serviço Windows via WinSW")
+        boolean withWildfly;
+
+        @Option(names = "--wildfly-home", description = "Diretório raiz do WildFly (padrão: {work-dir}\\wildfly)")
+        String wildflyHome;
+
+        @Option(names = "--wildfly-service-name", description = "Nome do serviço Windows do WildFly",
+                defaultValue = "WildFly")
+        String wildflyServiceName = "WildFly";
+
+        @Option(names = "--start", description = "Inicia o(s) serviço(s) imediatamente após a instalação")
+        boolean startAfterInstall;
+
+        @Override
+        public void run() {
+            try {
+                Path exe = Path.of(exePath);
+                Path dir = (workDir != null && !workDir.isBlank())
+                        ? Path.of(workDir)
+                        : (exe.getParent() != null ? exe.getParent() : Path.of("C:\\ProgramData\\WonderAgent"));
+
+                Optional<Path> winsw = serviceManager.resolveWinswBinary(winswPath, dir);
+                if (winsw.isEmpty()) {
+                    System.err.println("ERRO: winsw.exe não encontrado em " + dir + " nem no PATH.");
+                    System.err.println("Copie WinSW-x64.exe como winsw.exe para " + dir + " ou informe --winsw <caminho>.");
                     return;
                 }
 
-                // Configura diretório de trabalho e variáveis de ambiente
-                new ProcessBuilder(nssmPath, "set", "WonderAgent", "AppDirectory",
-                        "C:\\ProgramData\\WonderAgent").inheritIO().start().waitFor();
-                new ProcessBuilder(nssmPath, "set", "WonderAgent", "AppStdout",
-                        "C:\\ProgramData\\WonderAgent\\logs\\nssm-stdout.log").inheritIO().start().waitFor();
-                new ProcessBuilder(nssmPath, "set", "WonderAgent", "AppStderr",
-                        "C:\\ProgramData\\WonderAgent\\logs\\nssm-stderr.log").inheritIO().start().waitFor();
-                new ProcessBuilder(nssmPath, "set", "WonderAgent", "Start",
-                        "SERVICE_AUTO_START").inheritIO().start().waitFor();
+                log.info("Instalando serviço Windows WonderAgent via WinSW: exe={} winsw={}", exe, winsw.get());
+                serviceManager.installAgentService(exe, dir, winsw.get(), startAfterInstall);
+                System.out.println("Serviço WonderAgent instalado com sucesso via WinSW.");
 
-                System.out.println("Serviço WonderAgent instalado com sucesso.");
-                System.out.println("Para iniciar: sc start WonderAgent");
+                if (withWildfly) {
+                    Path wfHome = (wildflyHome != null && !wildflyHome.isBlank())
+                            ? Path.of(wildflyHome)
+                            : dir.resolve("wildfly");
+                    serviceManager.installWildflyService(wfHome, wildflyServiceName, dir, winsw.get(), false);
+                    System.out.println("Serviço " + wildflyServiceName + " instalado com sucesso via WinSW.");
+                }
+
+                if (!startAfterInstall) {
+                    System.out.println("Para iniciar: sc start WonderAgent");
+                }
             } catch (Exception e) {
                 System.err.println("Falha ao instalar serviço: " + e.getMessage());
-                log.error("Falha ao instalar serviço Windows", e);
+                log.error("Falha ao instalar serviço Windows via WinSW", e);
             }
         }
     }
 
     @Unremovable
-    @ApplicationScoped
+    @Dependent
     @Command(name = "uninstall", mixinStandardHelpOptions = true,
-             description = "Remove o serviço Windows")
+             description = "Remove o serviço Windows WonderAgent (e opcionalmente WildFly)")
     static class UninstallCommand implements Runnable {
 
-        @Option(names = "--nssm", description = "Caminho para nssm.exe", defaultValue = "nssm")
-        String nssmPath;
+        @Inject WinSwServiceManager serviceManager;
+
+        @Option(names = "--work-dir", description = "Diretório de instalação do agente",
+                defaultValue = "C:\\ProgramData\\WonderAgent")
+        String workDir = "C:\\ProgramData\\WonderAgent";
+
+        @Option(names = "--with-wildfly", description = "Também remove o serviço Windows do WildFly")
+        boolean withWildfly;
+
+        @Option(names = "--wildfly-service-name", description = "Nome do serviço Windows do WildFly",
+                defaultValue = "WildFly")
+        String wildflyServiceName = "WildFly";
 
         @Override
         public void run() {
             try {
-                log.info("Removendo serviço Windows WonderAgent");
-
-                // Para o serviço antes de remover
-                new ProcessBuilder("sc", "stop", "WonderAgent").inheritIO().start().waitFor();
-
-                Process remove = new ProcessBuilder(nssmPath, "remove", "WonderAgent", "confirm")
-                        .inheritIO()
-                        .start();
-                int rc = remove.waitFor();
-                if (rc != 0) {
-                    System.err.println("NSSM retornou código " + rc + " — verifique permissões de administrador.");
-                    return;
-                }
+                Path dir = Path.of(workDir);
+                log.info("Removendo serviço Windows WonderAgent via WinSW (dir={})", dir);
+                serviceManager.uninstallAgentService(dir);
                 System.out.println("Serviço WonderAgent removido com sucesso.");
+
+                if (withWildfly) {
+                    serviceManager.uninstallWildflyService(dir, wildflyServiceName);
+                    System.out.println("Serviço " + wildflyServiceName + " removido com sucesso.");
+                }
             } catch (Exception e) {
                 System.err.println("Falha ao remover serviço: " + e.getMessage());
                 log.error("Falha ao remover serviço Windows", e);
@@ -291,7 +492,94 @@ public class WonderAgentCommand implements Runnable {
     }
 
     @Unremovable
-    @ApplicationScoped
+    @Dependent
+    @Command(name = "ui", mixinStandardHelpOptions = true,
+             description = "Inicia o painel web local (127.0.0.1) em modo interativo para diagnóstico e ações rápidas")
+    static class UiCommand implements Runnable {
+
+        @Inject LocalWebUiServer webUiServer;
+
+        @Option(names = "--port", description = "Porta HTTP local (loopback 127.0.0.1)", defaultValue = "9898")
+        int port = 9898;
+
+        @Option(names = "--open", description = "Abre o navegador padrão automaticamente")
+        boolean openBrowser;
+
+        @Override
+        public void run() {
+            if (!webUiServer.start(port)) {
+                System.err.println("ERRO: não foi possível iniciar painel web na porta " + port);
+                return;
+            }
+            String url = "http://127.0.0.1:" + webUiServer.getActivePort();
+            System.out.println("Painel local disponível em: " + url);
+            System.out.println("Pressione Ctrl+C para encerrar.");
+            if (openBrowser) {
+                tryOpenBrowser(url);
+            }
+            CountDownLatch latch = new CountDownLatch(1);
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                webUiServer.stop();
+                latch.countDown();
+            }, "wonderagent-ui-shutdown"));
+            try {
+                latch.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        private static void tryOpenBrowser(String url) {
+            try {
+                String os = System.getProperty("os.name", "").toLowerCase();
+                if (os.contains("win")) {
+                    new ProcessBuilder("cmd", "/c", "start", "", url).start();
+                } else {
+                    new ProcessBuilder("xdg-open", url).start();
+                }
+            } catch (Exception e) {
+                log.debug("Não foi possível abrir navegador automaticamente: {}", e.getMessage());
+            }
+        }
+    }
+
+    @Unremovable
+    @Dependent
+    @Command(name = "self-update", mixinStandardHelpOptions = true,
+             description = "Baixa nova versão do wonderagent.exe e aplica atualização com rollback automático (Windows)")
+    static class SelfUpdateCommand implements Runnable {
+
+        @Inject AgentSelfUpdater selfUpdater;
+
+        @Option(names = "--url", required = true, description = "URL do novo executável wonderagent.exe")
+        String url;
+
+        @Option(names = "--version", description = "Versão alvo (usado no nome do arquivo em cache)", defaultValue = "manual")
+        String version = "manual";
+
+        @Option(names = "--sha256", description = "Checksum SHA-256 esperado (opcional)")
+        String sha256;
+
+        @Option(names = "--target", description = "Caminho explícito do wonderagent.exe a substituir (opcional)")
+        String targetExe;
+
+        @Override
+        public void run() {
+            try {
+                Path target = (targetExe != null && !targetExe.isBlank()) ? Path.of(targetExe) : null;
+                boolean triggered = selfUpdater.applyUpdate(version, url, sha256, target, System.out::println);
+                if (triggered) {
+                    System.out.println("Atualização agendada. Acompanhe o andamento em logs/self-update.log.");
+                }
+            } catch (AgentSelfUpdater.SelfUpdateException e) {
+                System.err.println("ERRO no self-update: " + e.getMessage());
+                log.error("Falha no self-update", e);
+            }
+        }
+    }
+
+    @Unremovable
+    @Dependent
     @Command(name = "db-version", mixinStandardHelpOptions = true,
              description = "Lê id_versaodb do banco Oracle e imprime na saída padrão")
     static class DbVersionCommand implements Runnable {
@@ -306,7 +594,7 @@ public class WonderAgentCommand implements Runnable {
     }
 
     @Unremovable
-    @ApplicationScoped
+    @Dependent
     @Command(name = "download-server", mixinStandardHelpOptions = true,
              description = "Baixa o ZIP do WildFly para o cache local (sem instalar). Usa zsync delta se já houver versão em cache.")
     static class DownloadServerCommand implements Runnable {
@@ -332,7 +620,7 @@ public class WonderAgentCommand implements Runnable {
     }
 
     @Unremovable
-    @ApplicationScoped
+    @Dependent
     @Command(name = "apply-server", mixinStandardHelpOptions = true,
              description = "Extrai e instala o ZIP do WildFly já presente no cache local. Execute download-server antes.")
     static class ApplyServerCommand implements Runnable {
@@ -354,7 +642,7 @@ public class WonderAgentCommand implements Runnable {
     }
 
     @Unremovable
-    @ApplicationScoped
+    @Dependent
     @Command(name = "provisionar", mixinStandardHelpOptions = true,
              description = "Baixa e instala o WildFly (download-server + apply-server). Se já estiver na versão correta, não faz nada.")
     static class ProvisionarCommand implements Runnable {
@@ -380,7 +668,7 @@ public class WonderAgentCommand implements Runnable {
     }
 
     @Unremovable
-    @ApplicationScoped
+    @Dependent
     @Command(name = "stop-wildfly", mixinStandardHelpOptions = true,
              description = "Para o WildFly graciosamente. Se não parar no timeout, força encerramento via forceKill.")
     static class StopWildflyCommand implements Runnable {
@@ -405,7 +693,7 @@ public class WonderAgentCommand implements Runnable {
     }
 
     @Unremovable
-    @ApplicationScoped
+    @Dependent
     @Command(name = "start-wildfly", mixinStandardHelpOptions = true,
              description = "Inicia o WildFly e aguarda confirmar RUNNING dentro do timeout configurado.")
     static class StartWildflyCommand implements Runnable {
@@ -424,7 +712,7 @@ public class WonderAgentCommand implements Runnable {
     }
 
     @Unremovable
-    @ApplicationScoped
+    @Dependent
     @Command(name = "config", mixinStandardHelpOptions = true,
              description = "Operações de configuração",
              subcommands = ConfigCommand.ShowCommand.class)
@@ -433,7 +721,8 @@ public class WonderAgentCommand implements Runnable {
 
         @Override public void run() { spec.commandLine().usage(System.out); }
 
-        @ApplicationScoped
+        @Unremovable
+        @Dependent
         @Command(name = "show", mixinStandardHelpOptions = true,
                  description = "Exibe a configuração ativa")
         static class ShowCommand implements Runnable {
@@ -442,17 +731,26 @@ public class WonderAgentCommand implements Runnable {
                 String[] keys = {
                     "agent.client-id",
                     "agent.version",
+                    "agent.home",
                     "agent.poll-interval",
                     "agent.central-url",
+                    "agent.ui.enabled",
+                    "agent.ui.port",
+                    "agent.self-update.enabled",
                     "driver.type",
                     "driver.wildfly.home",
                     "driver.wildfly.management-port",
                     "driver.wildfly.deploy-path",
                     "driver.wildfly.artifact-name",
                     "driver.wildfly.health-check-url",
-                    "nexus.username",
+                    "driver.wildfly.service-mode",
+                    "driver.wildfly.service-name",
+                    "download.repository.url",
+                    "download.repository.username",
                     "download.temp-dir",
                     "download.max-retries",
+                    "db.url",
+                    "db.username",
                 };
                 System.out.println("=== Configuração ativa ===");
                 var config = ConfigProvider.getConfig();

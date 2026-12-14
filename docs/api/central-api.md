@@ -17,6 +17,9 @@ Retorna o estado desejado para esta instalação.
   "warUrl": "http://192.168.0.86:8082/wnfe-releases/br/com/wonder/wnfe-war/2.45.1/wnfe-war-2.45.1.war",
   "runtimeType": "wildfly",
   "wildflyVersion": "1.0.0",
+  "agentVersion": "1.1.0",
+  "agentUrl": "http://192.168.0.86:8082/wnfe-releases/br/com/wonder/wonderagent/1.1.0/wonderagent-1.1.0.exe",
+  "agentSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "deployConfig": {
     "deployPath": "C:/wildfly/standalone/deployments",
     "healthCheckUrl": "http://localhost:8080/probusweb/health",
@@ -37,6 +40,9 @@ Retorna o estado desejado para esta instalação.
 | `warUrl` | string | URL completa do WAR no Reposilite |
 | `runtimeType` | string | Tipo de driver a usar (`wildfly`, `quarkus`) |
 | `wildflyVersion` | string\|null | Versão desejada do WildFly provisionado. `null` = servidor central não gerencia o WildFly desta instalação |
+| `agentVersion` | string\|null | Versão desejada do próprio `wonderagent.exe`. Opcional (`null` desativa auto-update neste ciclo) |
+| `agentUrl` | string\|null | URL de download do novo `wonderagent.exe` para auto-update |
+| `agentSha256` | string\|null | Checksum SHA-256 esperado do novo `wonderagent.exe` (opcional, recomendado) |
 | `deployConfig` | object | Parâmetros de deploy e health check |
 
 **Erros:**

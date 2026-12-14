@@ -11,7 +11,19 @@
 > `wildflyVersion` no desired-state, o agente baixa e instala o WildFly provisionado
 > automaticamente no primeiro ciclo de poll.
 
-## Passo a passo
+## Opção recomendada — Instalador Windows (Inno Setup + WinSW)
+
+Execute `WonderAgent-Setup-<versao>.exe` como Administrador. O assistente gráfico:
+1. Coleta `clientId`, URL do servidor central, token JWT, credenciais do Reposilite e (opcionalmente) Oracle.
+2. Executa `wonderagent.exe init --non-interactive` gravando `application.yaml` e `.env` sem expor senhas na linha de comando.
+3. Registra o serviço Windows `WonderAgent` (e opcionalmente `WildFly`) via **WinSW** (com rotação de logs e restart automático).
+4. Habilita o painel web local em `http://127.0.0.1:9898` e cria atalhos no Menu Iniciar.
+
+Ver [../../packaging/windows/README.md](../../packaging/windows/README.md) para instruções de geração do instalador.
+
+---
+
+## Instalação manual (CLI)
 
 ### 1. Obter clientId e JWT do servidor central
 
@@ -20,57 +32,21 @@ Você receberá:
 - `clientId`: string imutável (ex: `cliente-abc-prod-01`)
 - `jwtToken`: token JWT de longa duração
 
-### 2. Copiar o executável
+### 2. Copiar executáveis
 
 ```
 C:\ProgramData\WonderAgent\
 ├── wonderagent.exe
-└── application.yaml      ← criar conforme passo 3
+└── winsw.exe              ← WinSW-x64.exe (https://github.com/winsw/winsw/releases)
 ```
 
-### 3. Configurar application.yaml e .env
+### 3. Gerar `application.yaml` e `.env` com o assistente
 
-**`C:\ProgramData\WonderAgent\application.yaml`** — configuração principal:
-
-```yaml
-agent:
-  client-id: "cliente-abc-prod-01"    # recebido no passo 1
-  central-url: "https://deploy.wonder.com.br"
-  jwt-token: "eyJ..."                 # recebido no passo 1
-  poll-interval: "PT300S"             # ISO 8601: PT30S=30s, PT5M=5min, PT300S=5min
-
-driver:
-  wildfly:
-    artifact-name: "wnfe.war"
-    health-check-url: "http://localhost:8080/probusweb/health"
+```cmd
+> wonderagent.exe init
 ```
 
-**`C:\ProgramData\WonderAgent\.env`** — segredos (não versionar):
-
-```env
-# Obrigatório
-WONDER_REPO_PASSWORD=senha-do-reposilite
-
-# Opcional — conexão Oracle local para leitura de id_versaodb.
-# Se omitido, dbVersion é enviado como null ao servidor central.
-DB_URL=jdbc:oracle:thin:@//localhost:1521/ORCL
-DB_USERNAME=usuario
-DB_PASSWORD=senha
-
-# Modo de start/stop do WildFly (padrão: false)
-# false → standalone.sh / jboss-cli.sh diretamente (desenvolvimento/teste)
-# true  → serviço do SO: systemctl (Linux) ou sc (Windows)
-WILDFLY_SERVICE_MODE=true
-```
-
-> **Credenciais do WildFly**: `WILDFLY_MGMT_USER` e `WILDFLY_MGMT_PASSWORD` são
-> geradas automaticamente pelo agente no primeiro provisionamento e regravadas
-> sempre que a extração de um novo ZIP zerar o `mgmt-users.properties`. Não é
-> necessário configurá-las manualmente.
->
-> **Credenciais do banco**: `DB_URL`, `DB_USERNAME` e `DB_PASSWORD` acima também são
-> propagadas para o `.env` do WildFly (como `DB_URL`, `DB_USER`, `DB_PASSWORD`) a cada
-> provisionamento — ver [configuration.md](configuration.md#propagação-para-o-wildfly).
+O comando guia interativamente todos os campos e grava `application.yaml` e `.env` corretamente (sem vazar segredos no YAML).
 
 Ver [configuration.md](configuration.md) para referência completa.
 
@@ -81,27 +57,22 @@ Ver [configuration.md](configuration.md) para referência completa.
 RUNNING
 ```
 
-Se retornar `UNKNOWN`, verificar se o WildFly está rodando.
+### 5. Instalar como serviço Windows (WinSW)
 
-### 5. Instalar como serviço Windows
-
-```
-> wonderagent.exe install
+```cmd
+> wonderagent.exe install --with-wildfly --start
 ```
 
-Ou manualmente via NSSM:
-```
-nssm install WonderAgent "C:\ProgramData\WonderAgent\wonderagent.exe"
-nssm set WonderAgent AppDirectory "C:\ProgramData\WonderAgent"
-nssm start WonderAgent
-```
+O comando gera `WonderAgentService.xml` (e `WildFlyService.xml` + `wildfly-service-launcher.cmd` quando `--with-wildfly` é informado), registra os serviços via WinSW e inicia o `WonderAgent`.
 
-### 6. Verificar serviço
+### 6. Verificar serviço e painel local
 
-```
+```cmd
 > sc query WonderAgent
 STATE: 4 RUNNING
 ```
+
+Abra `http://127.0.0.1:9898` no navegador local do servidor para acompanhar status, logs e ações rápidas.
 
 ### 7. Confirmar no servidor central
 

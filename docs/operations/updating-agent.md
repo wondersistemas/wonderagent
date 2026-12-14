@@ -1,9 +1,28 @@
 # Atualizando o Próprio Agente
 
-O agente não se auto-atualiza — atualizar o `wonderagent.exe` é uma operação manual
-(ou automatizada via script PowerShell no Task Scheduler).
+O WonderAgent suporta **auto-update automático no Windows** (controlado por `agent.self-update.enabled: true`) com backup e rollback automático, além de atualização manual via CLI ou PowerShell.
 
-## Processo
+## Auto-update automático (recomendado)
+
+Quando o servidor central retorna `agentVersion` (diferente de `agent.version`) e `agentUrl` no endpoint `GET /api/v1/agents/{clientId}/desired-state` (opcionalmente com `agentSha256`):
+
+1. O agente baixa o novo `.exe` para `downloads\wonderagent-<versao>.exe`.
+2. Valida o SHA-256 (se informado).
+3. Gera e dispara `downloads\apply-agent-update.ps1` em processo desacoplado:
+   - Para o serviço `WonderAgent` (via WinSW ou `sc stop`).
+   - Cria backup `wonderagent.exe.bak`.
+   - Substitui `wonderagent.exe` (com até 10 tentativas caso o Windows retenha lock temporário).
+   - Inicia o serviço `WonderAgent` e confirma estado `Running`.
+   - Em caso de falha na cópia ou no start, **restaura automaticamente `wonderagent.exe.bak`** e reinicia o serviço.
+4. Todo o processo é registrado em `C:\ProgramData\WonderAgent\logs\self-update.log`.
+
+## Disparo manual via CLI
+
+```cmd
+wonderagent.exe self-update --url https://.../wonderagent-1.1.0.exe --version 1.1.0 --sha256 <hex>
+```
+
+## Processo manual (fallback)
 
 ```powershell
 # 1. Parar o serviço

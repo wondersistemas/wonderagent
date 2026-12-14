@@ -1,0 +1,141 @@
+package br.com.wonder.agent.core.service;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class WinSwServiceManagerTest {
+
+    @TempDir Path tempDir;
+
+    @Test
+    void installAgentService_geraXmlCopiaWrapperEExecutaInstallEStart() throws Exception {
+        Path fakeWinsw = tempDir.resolve("winsw.exe");
+        Files.writeString(fakeWinsw, "fake-winsw-binary");
+        Path fakeAgent = tempDir.resolve("wonderagent.exe");
+        Files.writeString(fakeAgent, "fake-agent-binary");
+
+        List<List<String>> executed = new ArrayList<>();
+        WinSwServiceManager manager = new WinSwServiceManager((cmd, dir) -> {
+            executed.add(cmd);
+            return 0;
+        });
+
+        manager.installAgentService(fakeAgent, tempDir, fakeWinsw, true);
+
+        Path wrapperExe = tempDir.resolve("WonderAgentService.exe");
+        Path wrapperXml = tempDir.resolve("WonderAgentService.xml");
+        assertThat(wrapperExe).exists();
+        assertThat(wrapperXml).exists();
+
+        String xml = Files.readString(wrapperXml);
+        assertThat(xml).contains("<id>WonderAgent</id>");
+        assertThat(xml).contains("<executable>" + fakeAgent.toAbsolutePath() + "</executable>");
+        assertThat(xml).contains("roll-by-size");
+        assertThat(xml).contains("<onfailure action=\"restart\"");
+
+        assertThat(executed).hasSize(2);
+        assertThat(executed.get(0)).containsExactly(wrapperExe.toAbsolutePath().toString(), "install");
+        assertThat(executed.get(1)).containsExactly(wrapperExe.toAbsolutePath().toString(), "start");
+    }
+
+    @Test
+    void installWildflyService_geraLauncherCmdEXmlComServiceIdCustomizado() throws Exception {
+        Path fakeWinsw = tempDir.resolve("winsw.exe");
+        Files.writeString(fakeWinsw, "fake-winsw-binary");
+        Path wfHome = tempDir.resolve("wildfly");
+
+        List<List<String>> executed = new ArrayList<>();
+        WinSwServiceManager manager = new WinSwServiceManager((cmd, dir) -> {
+            executed.add(cmd);
+            return 0;
+        });
+
+        manager.installWildflyService(wfHome, "WonderWildFly", tempDir, fakeWinsw, false);
+
+        Path launcher = tempDir.resolve("wildfly-service-launcher.cmd");
+        Path wrapperXml = tempDir.resolve("WildFlyService.xml");
+        assertThat(launcher).exists();
+        assertThat(wrapperXml).exists();
+
+        String cmd = Files.readString(launcher);
+        assertThat(cmd).contains("NOPAUSE=true");
+        assertThat(cmd).contains(".env");
+        assertThat(cmd).contains("standalone.bat");
+
+        String xml = Files.readString(wrapperXml);
+        assertThat(xml).contains("<id>WonderWildFly</id>");
+        assertThat(xml).contains(launcher.toAbsolutePath().toString());
+        assertThat(executed).hasSize(1);
+        assertThat(executed.get(0)).endsWith("install");
+    }
+
+    @Test
+    void uninstallAgentService_quandoWrapperExiste_executaStopEUninstallViaWinSw() throws Exception {
+        Path wrapperExe = tempDir.resolve("WonderAgentService.exe");
+        Files.writeString(wrapperExe, "fake-winsw");
+
+        List<List<String>> executed = new ArrayList<>();
+        WinSwServiceManager manager = new WinSwServiceManager((cmd, dir) -> {
+            executed.add(cmd);
+            return 0;
+        });
+
+        manager.uninstallAgentService(tempDir);
+
+        assertThat(executed).hasSize(2);
+        assertThat(executed.get(0)).containsExactly(wrapperExe.toString(), "stop");
+        assertThat(executed.get(1)).containsExactly(wrapperExe.toString(), "uninstall");
+    }
+
+    @Test
+    void uninstallAgentService_quandoWrapperAusente_usaFallbackScExe() throws Exception {
+        List<List<String>> executed = new ArrayList<>();
+        WinSwServiceManager manager = new WinSwServiceManager((cmd, dir) -> {
+            executed.add(cmd);
+            return 0;
+        });
+
+        manager.uninstallAgentService(tempDir);
+
+        assertThat(executed).hasSize(2);
+        assertThat(executed.get(0)).containsExactly("sc", "stop", "WonderAgent");
+        assertThat(executed.get(1)).containsExactly("sc", "delete", "WonderAgent");
+    }
+
+    @Test
+    void installAgentService_quandoWinSwRetornaErro_lancaServiceException() throws Exception {
+        Path fakeWinsw = tempDir.resolve("winsw.exe");
+        Files.writeString(fakeWinsw, "fake-winsw");
+        Path fakeAgent = tempDir.resolve("wonderagent.exe");
+        Files.writeString(fakeAgent, "fake-agent");
+
+        WinSwServiceManager manager = new WinSwServiceManager((cmd, dir) -> 5);
+
+        assertThatThrownBy(() -> manager.installAgentService(fakeAgent, tempDir, fakeWinsw, false))
+                .isInstanceOf(WinSwServiceManager.ServiceException.class)
+                .hasMessageContaining("código 5");
+    }
+
+    @Test
+    void resolveWinswBinary_encontraWinswNoDiretorioDeTrabalho() throws Exception {
+        Path winsw = tempDir.resolve("winsw.exe");
+        Files.writeString(winsw, "bin");
+
+        WinSwServiceManager manager = new WinSwServiceManager((cmd, dir) -> 0);
+        assertThat(manager.resolveWinswBinary(null, tempDir)).contains(winsw.toAbsolutePath());
+    }
+
+    @Test
+    void xmlEscape_escapaCaracteresEspeciais() {
+        assertThat(WinSwServiceManager.xmlEscape("C:\\A & B\\<test>'\""))
+                .isEqualTo("C:\\A &amp; B\\&lt;test&gt;&apos;&quot;");
+    }
+}

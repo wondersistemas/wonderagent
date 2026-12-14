@@ -4,7 +4,7 @@
 wonderagent.exe [comando] [opções]
 ```
 
-Sem comando: inicia em modo serviço (bloqueante — use NSSM para gerenciar como serviço Windows).
+Sem comando: inicia em modo serviço (bloqueante — gerenciado via WinSW como serviço Windows, iniciando também o painel web local em `http://127.0.0.1:9898` se `agent.ui.enabled=true`).
 
 ---
 
@@ -108,27 +108,56 @@ Requer `DB_URL`, `DB_USERNAME` e `DB_PASSWORD` configurados no `.env`.
 42
 ```
 
-### `install`
-Registra `wonderagent.exe` como serviço Windows via NSSM. Deve ser executado como Administrador.
+### `init`
+Assistente de configuração inicial que gera `application.yaml` e `.env` (sem vazar segredos no YAML). Suporta modo interativo ou `--non-interactive` (usado pelo instalador Inno Setup).
 ```
-> wonderagent.exe install
-> wonderagent.exe install C:\ProgramData\WonderAgent\wonderagent.exe --nssm C:\tools\nssm.exe
+> wonderagent.exe init
+> wonderagent.exe init --non-interactive --dir C:\ProgramData\WonderAgent --client-id cli-01
+```
+Segredos podem ser informados via variáveis de ambiente (`INIT_JWT_TOKEN`, `INIT_REPO_PASSWORD`, `INIT_DB_PASSWORD`) para não aparecerem na linha de comando.
+
+### `install`
+Registra `wonderagent.exe` (e opcionalmente o WildFly) como serviço Windows via **WinSW** (gera `WonderAgentService.xml` / `WildFlyService.xml` com rotação de logs e restart automático). Deve ser executado como Administrador.
+```
+> wonderagent.exe install --start
+> wonderagent.exe install C:\ProgramData\WonderAgent\wonderagent.exe --with-wildfly --start
 ```
 
 | Parâmetro | Padrão | Descrição |
 |---|---|---|
 | `[exePath]` | `C:\ProgramData\WonderAgent\wonderagent.exe` | Caminho para o executável |
-| `--nssm` | `nssm` | Caminho para nssm.exe |
+| `--winsw` | auto (`winsw.exe` no work-dir ou PATH) | Caminho para `winsw.exe` |
+| `--work-dir` | pasta do `exePath` | Diretório de trabalho do serviço |
+| `--with-wildfly` | `false` | Também registra o serviço Windows do WildFly via WinSW |
+| `--wildfly-home` | `{work-dir}\wildfly` | Diretório raiz do WildFly |
+| `--wildfly-service-name` | `WildFly` | Nome do serviço Windows do WildFly |
+| `--start` | `false` | Inicia o serviço após instalar |
 
 ### `uninstall`
-Remove o serviço Windows.
+Para e remove o serviço Windows WonderAgent (e opcionalmente WildFly) via WinSW (com fallback `sc.exe`).
 ```
 > wonderagent.exe uninstall
+> wonderagent.exe uninstall --with-wildfly
 ```
 
 | Opção | Padrão | Descrição |
 |---|---|---|
-| `--nssm` | `nssm` | Caminho para nssm.exe |
+| `--work-dir` | `C:\ProgramData\WonderAgent` | Diretório de instalação do agente |
+| `--with-wildfly` | `false` | Também remove o serviço do WildFly |
+| `--wildfly-service-name` | `WildFly` | Nome do serviço Windows do WildFly |
+
+### `ui`
+Inicia o painel web local em `http://127.0.0.1:<porta>` em modo interativo (loopback apenas) para diagnóstico, visualização de logs e ações rápidas.
+```
+> wonderagent.exe ui --open
+> wonderagent.exe ui --port 9898
+```
+
+### `self-update`
+Baixa uma nova versão do `wonderagent.exe`, valida SHA-256 (opcional) e agenda a troca do binário com backup e rollback automático em caso de falha ao reiniciar o serviço.
+```
+> wonderagent.exe self-update --url https://repo/wonderagent-1.1.0.exe --version 1.1.0 --sha256 <hex>
+```
 
 ### `config show`
 Exibe a configuração ativa resolvida (application.yaml + variáveis de ambiente).

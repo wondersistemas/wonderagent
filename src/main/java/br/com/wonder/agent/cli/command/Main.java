@@ -1,6 +1,7 @@
 package br.com.wonder.agent.cli.command;
 
 import io.quarkus.picocli.runtime.PicocliRunner;
+import io.quarkus.runtime.Quarkus;
 import io.quarkus.runtime.QuarkusApplication;
 import io.quarkus.runtime.annotations.QuarkusMain;
 import jakarta.inject.Inject;
@@ -9,6 +10,8 @@ import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.nio.charset.Charset;
+import java.nio.file.Files;
+import java.nio.file.Path;
 
 /**
  * Entry point customizado para garantir encoding correto no console do Windows.
@@ -20,6 +23,19 @@ public class Main implements QuarkusApplication {
 
     @Inject
     PicocliRunner picocliRunner;
+
+    /**
+     * Carrega ./application.yaml do diretório de trabalho (ex: C:\ProgramData\WonderAgent\application.yaml)
+     * automaticamente antes do boot do Quarkus. Por padrão o Quarkus só lê ./config/application.yaml.
+     */
+    public static void main(String... args) {
+        if (System.getProperty("quarkus.config.locations") == null
+                && System.getenv("QUARKUS_CONFIG_LOCATIONS") == null
+                && Files.isRegularFile(Path.of("application.yaml"))) {
+            System.setProperty("quarkus.config.locations", "application.yaml");
+        }
+        Quarkus.run(Main.class, args);
+    }
 
     @Override
     public int run(String... args) throws Exception {

@@ -6,6 +6,7 @@ import br.com.wonder.agent.core.deploy.DeployPipeline;
 import br.com.wonder.agent.core.download.ArtifactDownloader;
 import br.com.wonder.agent.core.download.ZsyncChecksumReader;
 import br.com.wonder.agent.core.provision.WildflyProvisioner;
+import br.com.wonder.agent.core.update.AgentSelfUpdater;
 import br.com.wonder.agent.model.config.AgentStatusReport;
 import br.com.wonder.agent.model.config.DesiredState;
 import br.com.wonder.agent.model.deploy.Artifact;
@@ -45,6 +46,7 @@ public class AgentOrchestrator {
     @Inject WildflyProvisioner wildflyProvisioner;
     @Inject DatabaseVersionReader databaseVersionReader;
     @Inject ZsyncChecksumReader zsyncChecksumReader;
+    @Inject AgentSelfUpdater selfUpdater;
 
     @ConfigProperty(name = "agent.client-id")
     String clientId;
@@ -147,6 +149,11 @@ public class AgentOrchestrator {
         try {
             progress.accept("Verificando versão disponível no servidor central...");
             DesiredState desired = centralClient.fetchDesiredState(clientId);
+
+            if (selfUpdater != null && selfUpdater.checkAndApply(desired, progress)) {
+                progress.accept("Auto-update do agente iniciado — encerrando ciclo atual.");
+                return Optional.empty();
+            }
 
             if (desired.wildflyVersion() != null) {
                 try {

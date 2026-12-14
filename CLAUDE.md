@@ -18,14 +18,15 @@ em servidores Windows de clientes. O acesso é indireto (RDP, às vezes com VPN 
 - **GraalVM Native Image**: `.exe` único, sem JVM no servidor do cliente.
 - **Quarkus**: framework base — Native Image first-class, CDI familiar, serve como lab de migração futura do app principal (wnfe).
 - **Windows 64**: única plataforma alvo.
-- **NSSM**: gerencia o `.exe` como serviço Windows.
+- **WinSW**: gerencia o `.exe` (e opcionalmente o WildFly) como serviço Windows (substituiu o NSSM).
+- **Instalador Inno Setup**: `packaging/windows/wonderagent.iss` gera instalador `.exe` único com wizard gráfico.
 - **Sem container**: certificados A3 (PKCS#11) usam keystore nativa do Windows — container não é viável.
 - **Java 21**: versão do compilador para este projeto.
 
 ## Restrições importantes
 
 - Certificados A3 via PKCS#11 com keystore nativa do Windows impedem containerização.
-- O agente não se auto-atualiza — atualização do `wonderagent.exe` é manual ou via script PowerShell externo.
+- Auto-update do `wonderagent.exe` via `AgentSelfUpdater` (PowerShell desacoplado com backup e rollback automático), disparado por `DesiredState.agentVersion`/`agentUrl` ou `wonderagent self-update`.
 - Toda comunicação com o servidor central é HTTPS de saída (porta 443) — sem porta de entrada aberta no servidor do cliente.
 
 ## Estrutura do projeto
@@ -59,11 +60,15 @@ cli/command/  ← Entry point Picocli (WonderAgentCommand, Main)
 - Conexão Oracle configurável via `.env`: `DB_URL`, `DB_USERNAME`, `DB_PASSWORD` — mapeados para propriedades `db.*` no `application.yaml`; leitura ignorada quando `DB_URL` está vazio
 - Credenciais de banco do `.env` do agente são propagadas para `{wildfly.home}/.env` (`DB_URL`, `DB_USER`, `DB_PASSWORD`) em todo provisionamento — inclusive `apply-server`; o `.env` do agente é a fonte da verdade e o upsert preserva as demais linhas. O usuário admin da management API é recriado quando a extração do ZIP zera o `mgmt-users.properties`
 - `DriverProducer` com seleção de driver via CDI `Instance<RuntimeDriver>` + `@Named`
-- Comandos `install` e `uninstall` do NSSM implementados
+- Comandos `install` e `uninstall` via **WinSW** (`WinSwServiceManager`) com suporte opcional ao serviço Windows do WildFly (`--with-wildfly`)
+- Comando `init` (interativo e `--non-interactive`) via `AgentConfigInitializer` + instalador Windows Inno Setup (`packaging/windows/`)
+- Painel Web local embutido (`LocalWebUiServer` usando `jdk.httpserver`, estritamente em `127.0.0.1:9898`, sem dependências extras) — ativo em modo serviço e via `wonderagent ui`
+- Auto-update do agente (`AgentSelfUpdater`) com validação SHA-256 e rollback automático via PowerShell (`DesiredState.agentVersion`/`agentUrl`/`agentSha256` e comando `self-update`)
+- Detecção de PID no Windows via PowerShell CIM (`Get-CimInstance Win32_Process`), com fallback `wmic` para Windows legado
 - Comando `config show` implementado via `ConfigProvider`
 - `reflect-config.json`, `resource-config.json`, `proxy-config.json` e `native-image.properties` em `src/main/resources/META-INF/native-image/br.com.wonder/wonderagent/`
 - Índice Jandex gerado via `jandex-maven-plugin` 3.1.7
-- `@TopCommand` + `@ApplicationScoped` + `@Unremovable` em todos os subcomandos Picocli (sem `@Unremovable` o Quarkus remove os beans em build-time e a injeção falha com NPE)
+- `@TopCommand` + `@Dependent` + `@Unremovable` em todos os subcomandos Picocli (`@Dependent` evita client proxy do CDI que faz o Picocli gravar `@Option`/`@Parameters` no proxy em vez da instância real; `@Unremovable` evita remoção em build-time)
 - `@RestClient` no injection point `AgentOrchestrator#centralClient`
 - `@Typed(WildflyDriver.class)` em `WildflyDriver` evita ambiguidade CDI; por isso `DriverProducer` injeta `Instance<WildflyDriver>` (tipo concreto) em vez de `Instance<RuntimeDriver>`
 - Propriedades opcionais que podem ser string vazia usam `Optional<String>` — SmallRye Config rejeita `String` com valor `""` (ex: `download.repository.password`)

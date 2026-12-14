@@ -208,6 +208,33 @@ class WildflyDriverDetectStateTest {
         assertThat(driver.findWildflyPid()).isEmpty();
     }
 
+    @Test
+    void buildCimPidCommand_escapaAspasSimplesEUsaCaminhoCompletoJbossModulesJar() {
+        String cmd = WildflyDriver.buildCimPidCommand("C:\\Cliente's App\\wildfly\\jboss-modules.jar");
+        assertThat(cmd).contains("Get-CimInstance Win32_Process -Filter \"Name = 'java.exe' OR Name = 'javaw.exe'\"");
+        assertThat(cmd).contains("C:\\Cliente''s App\\wildfly\\jboss-modules.jar");
+    }
+
+    @Test
+    void matchesWildflyCommandLine_naoConfundeDiretorioComPrefixoSemelhante() {
+        String prodJar = "C:\\Wonder\\wildfly\\jboss-modules.jar";
+        String prodCmd = "java.exe -jar \"C:\\Wonder\\wildfly\\jboss-modules.jar\" -mp C:\\Wonder\\wildfly\\modules";
+        String homologCmd = "java.exe -jar \"C:\\Wonder\\wildfly-homolog\\jboss-modules.jar\" -mp C:\\Wonder\\wildfly-homolog\\modules";
+        String otherJavaCmd = "java.exe -jar C:\\OutroApp\\app.jar";
+
+        assertThat(WildflyDriver.matchesWildflyCommandLine(prodCmd, prodJar, true)).isTrue();
+        assertThat(WildflyDriver.matchesWildflyCommandLine(homologCmd, prodJar, true)).isFalse();
+        assertThat(WildflyDriver.matchesWildflyCommandLine(otherJavaCmd, prodJar, true)).isFalse();
+    }
+
+    @Test
+    void parseFirstPidLine_suportaSaidaCimEWmic() {
+        assertThat(WildflyDriver.parseFirstPidLine("12345\r\n67890")).hasValue(12345L);
+        assertThat(WildflyDriver.parseFirstPidLine("\r\nProcessId=4321\r\n")).hasValue(4321L);
+        assertThat(WildflyDriver.parseFirstPidLine("   \n  ")).isEmpty();
+        assertThat(WildflyDriver.parseFirstPidLine("erro qualquer")).isEmpty();
+    }
+
     private void setField(Object target, String fieldName, Object value) throws Exception {
         Class<?> clazz = target.getClass();
         while (clazz != null) {
