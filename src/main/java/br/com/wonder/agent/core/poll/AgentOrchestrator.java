@@ -101,6 +101,33 @@ public class AgentOrchestrator {
         log.info("Modo serviço ativo — poll a cada {}s", intervalSeconds);
     }
 
+    /** Indica se há um ciclo de poll, deploy ou ação exclusiva em execução no momento. */
+    public boolean isBusy() {
+        return running.get();
+    }
+
+    /**
+     * Executa uma ação exclusiva (ex: start/stop/provisionamento acionado pelo painel local)
+     * compartilhando o mesmo lock {@code running} do scheduler, impedindo que um ciclo automático
+     * e uma ação manual operem simultaneamente sobre o WildFly.
+     *
+     * @return {@code true} se o lock foi adquirido e a ação executou; {@code false} se ocupado ou em shutdown.
+     */
+    public boolean tryRunExclusive(Runnable action) {
+        if (shuttingDown.get()) {
+            return false;
+        }
+        if (!running.compareAndSet(false, true)) {
+            return false;
+        }
+        try {
+            action.run();
+            return true;
+        } finally {
+            running.set(false);
+        }
+    }
+
     /** Executa um ciclo imediato bloqueando enquanto roda. */
     public void pollNow() {
         pollNow(msg -> {});
@@ -116,15 +143,9 @@ public class AgentOrchestrator {
             progress.accept("Encerramento em curso — ciclo cancelado.");
             return;
         }
-        if (!running.compareAndSet(false, true)) {
+        if (!tryRunExclusive(() -> doPoll(progress))) {
             log.info("Ciclo de poll já em execução — solicitação manual ignorada (clientId={})", clientId);
             progress.accept("Já existe um ciclo de verificação/deploy em andamento.");
-            return;
-        }
-        try {
-            doPoll(progress);
-        } finally {
-            running.set(false);
         }
     }
 

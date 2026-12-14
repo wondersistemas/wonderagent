@@ -530,14 +530,22 @@ public class WonderAgentCommand implements Runnable {
         @Override
         public Integer call() {
             if (!webUiServer.start(port)) {
+                if (openBrowser && isLocalPortOpen(port)) {
+                    String existingUrl = buildAuthenticatedUiUrl(port, webUiServer.tokenFilePath());
+                    System.out.println("Painel do serviço já está ativo na porta " + port + " — abrindo navegador...");
+                    tryOpenBrowser(existingUrl);
+                    return ExitCode.OK;
+                }
                 System.err.println("ERRO: não foi possível iniciar painel web na porta " + port);
                 return ExitCode.SOFTWARE;
             }
-            String url = "http://127.0.0.1:" + webUiServer.getActivePort();
-            System.out.println("Painel local disponível em: " + url);
+            int active = webUiServer.getActivePort();
+            String baseUrl = "http://127.0.0.1:" + active;
+            System.out.println("Painel local disponível em: " + baseUrl);
+            System.out.println("Token administrativo:       " + webUiServer.tokenFilePath().toAbsolutePath());
             System.out.println("Pressione Ctrl+C para encerrar.");
             if (openBrowser) {
-                tryOpenBrowser(url);
+                tryOpenBrowser(buildAuthenticatedUiUrl(active, webUiServer.tokenFilePath()));
             }
             CountDownLatch latch = new CountDownLatch(1);
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
@@ -550,6 +558,30 @@ public class WonderAgentCommand implements Runnable {
                 Thread.currentThread().interrupt();
             }
             return ExitCode.OK;
+        }
+
+        private static String buildAuthenticatedUiUrl(int port, Path tokenFile) {
+            String base = "http://127.0.0.1:" + port;
+            try {
+                if (tokenFile != null && Files.isRegularFile(tokenFile)) {
+                    String tok = Files.readString(tokenFile).trim();
+                    if (!tok.isEmpty()) {
+                        return base + "/#token=" + tok;
+                    }
+                }
+            } catch (Exception ignored) {
+                // Sem permissão de leitura em .ui-token (usuário não-admin) → abre URL sem token
+            }
+            return base;
+        }
+
+        private static boolean isLocalPortOpen(int port) {
+            try (var sock = new java.net.Socket()) {
+                sock.connect(new java.net.InetSocketAddress("127.0.0.1", port), 1000);
+                return true;
+            } catch (IOException e) {
+                return false;
+            }
         }
 
         private static void tryOpenBrowser(String url) {

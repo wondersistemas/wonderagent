@@ -75,7 +75,7 @@ if (-not $SkipNativeBuild) {
 
     Push-Location $RepoRoot
     try {
-        & mvn clean package -Pnative "-Dmaven.test.skip=true"
+        & mvn clean package -Pnative "-Dmaven.test.skip=true" "-Dagent.build.version=$Version"
         if ($LASTEXITCODE -ne 0) { throw "Build Maven/Native Image falhou (exit $LASTEXITCODE)" }
     } finally {
         Pop-Location

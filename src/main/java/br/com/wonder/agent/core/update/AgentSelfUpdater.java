@@ -226,7 +226,7 @@ public class AgentSelfUpdater {
 
         progress.accept("Baixando nova versão do WonderAgent (" + safeVersion + ")...");
         log.info("Iniciando auto-update do agente: {} → {} ({})", currentVersion, safeVersion, parsedUrl);
-        downloadFile(parsedUrl, stagedExe);
+        downloadFile(parsedUrl, stagedExe, hasSha);
 
         if (hasSha) {
             verifySha256(stagedExe, expectedSha256.trim());
@@ -248,9 +248,11 @@ public class AgentSelfUpdater {
 
         try {
             Files.createDirectories(logFile.getParent());
+            Files.deleteIfExists(scriptFile);
             String script = renderUpdateScript(targetExe, stagedExe, workDir, logFile,
                     WinSwServiceManager.AGENT_SERVICE_ID, ProcessHandle.current().pid());
-            Files.writeString(scriptFile, script, StandardCharsets.UTF_8);
+            // UTF-8 com BOM (\uFEFF) garante parsing correto no Windows PowerShell 5.1 mesmo com caminhos acentuados
+            Files.writeString(scriptFile, "\uFEFF" + script, StandardCharsets.UTF_8);
 
             progress.accept("Agendando troca do executável e reinício do serviço " + WinSwServiceManager.AGENT_SERVICE_ID + "...");
             launcher.launch(buildDetachedLaunchCommand(scriptFile));
@@ -293,7 +295,13 @@ public class AgentSelfUpdater {
         try {
             String reported = versionProbe.probeVersion(stagedExe, stagingDir);
             if (reported == null || reported.isBlank()) {
-                return;
+                deleteQuietly(stagedExe);
+                if (expectedSha256 != null && !expectedSha256.isBlank()) {
+                    recordAttempt(expectedVersion, expectedSha256.trim());
+                }
+                throw new SelfUpdateException(
+                        "Novo executável não reportou versão válida ao executar --version",
+                        null);
             }
             String normalized = reported.trim();
             if (!normalized.equals(expectedVersion) && !normalized.endsWith(" " + expectedVersion)) {
@@ -473,9 +481,10 @@ public class AgentSelfUpdater {
         return Files.isRegularFile(defaultExe) ? defaultExe.toAbsolutePath().normalize() : null;
     }
 
-    private void downloadFile(URI initialUri, Path destination) throws SelfUpdateException {
+    private void downloadFile(URI initialUri, Path destination, boolean hasSha256) throws SelfUpdateException {
         try {
             Files.createDirectories(destination.getParent());
+            Files.deleteIfExists(destination);
             HttpClient client = HttpClient.newBuilder()
                     .followRedirects(HttpClient.Redirect.NEVER)
                     .connectTimeout(Duration.ofSeconds(30))
@@ -493,6 +502,7 @@ public class AgentSelfUpdater {
                     attachAuthHeaderIfMatching(currentUri, reqBuilder);
                 }
 
+                Files.deleteIfExists(destination);
                 HttpResponse<Path> resp = client.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofFile(destination));
                 int status = resp.statusCode();
 
@@ -506,6 +516,12 @@ public class AgentSelfUpdater {
                     URI nextUri = parseHttpUri(currentUri.resolve(location).toString());
                     if ("https".equalsIgnoreCase(initialUri.getScheme()) && !"https".equalsIgnoreCase(nextUri.getScheme())) {
                         throw new SelfUpdateException("Redirecionamento inseguro de HTTPS para HTTP bloqueado: " + nextUri, null);
+                    }
+                    if (!hasSha256 && !isTrustedUpdateUri(nextUri)) {
+                        throw new SelfUpdateException(
+                                "Atualização sem SHA-256 recusada após redirecionamento para origem não confiável: "
+                                        + nextUri.getHost(),
+                                null);
                     }
                     currentUri = nextUri;
                     continue;
@@ -741,7 +757,7 @@ public class AgentSelfUpdater {
                     }
                     Write-Log "Auto-update concluido com sucesso!"
                 } catch {
-                    Write-Log "ERRO no auto-update: $($_.Exception.Message) — iniciando rollback"
+                    Write-Log "ERRO no auto-update: $($_.Exception.Message) - iniciando rollback"
                     if (Test-Path $BackupExe) {
                         try {
                             Copy-Item -Path $BackupExe -Destination $TargetExe -Force

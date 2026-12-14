@@ -51,31 +51,19 @@ public class WinSwServiceManager {
     }
 
     /**
-     * Gera WonderAgentService.xml, copia o binário WinSW e registra o serviço Windows WonderAgent.
+     * Gera WonderAgentService.xml, copia o binário WinSW e registra (ou atualiza de forma idempotente)
+     * o serviço Windows WonderAgent.
      */
     public void installAgentService(Path exePath, Path workDir, Path winswSource, boolean startAfterInstall)
             throws ServiceException {
-        try {
-            Files.createDirectories(workDir);
-            Files.createDirectories(workDir.resolve("logs"));
-
-            Path wrapperExe = prepareWrapperBinary(winswSource, workDir, AGENT_WRAPPER_NAME);
-            Path xmlFile = workDir.resolve(AGENT_WRAPPER_NAME + ".xml");
-            Files.writeString(xmlFile, renderAgentXml(exePath, workDir));
-            log.info("Descritor WinSW gravado em {}", xmlFile);
-
-            runOrThrow(List.of(wrapperExe.toString(), "install"), workDir,
-                    "Falha ao instalar serviço " + AGENT_SERVICE_ID + " via WinSW");
-
-            if (startAfterInstall) {
-                runOrThrow(List.of(wrapperExe.toString(), "start"), workDir,
-                        "Serviço " + AGENT_SERVICE_ID + " instalado, mas falhou ao iniciar");
-            }
-        } catch (ServiceException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new ServiceException("Erro ao instalar serviço " + AGENT_SERVICE_ID + ": " + e.getMessage(), e);
-        }
+        installOrUpdateService(
+                winswSource,
+                workDir,
+                AGENT_WRAPPER_NAME,
+                AGENT_SERVICE_ID,
+                renderAgentXml(exePath, workDir),
+                startAfterInstall
+        );
     }
 
     /**
@@ -95,27 +83,79 @@ public class WinSwServiceManager {
         String effectiveName = (serviceName != null && !serviceName.isBlank()) ? serviceName : "WildFly";
         try {
             Files.createDirectories(workDir);
-            Files.createDirectories(workDir.resolve("logs"));
-
             Path launcher = workDir.resolve("wildfly-service-launcher.cmd");
             Files.writeString(launcher, renderWildflyLauncherCmd(wildflyHome));
 
-            Path wrapperExe = prepareWrapperBinary(winswSource, workDir, WILDFLY_WRAPPER_NAME);
-            Path xmlFile = workDir.resolve(WILDFLY_WRAPPER_NAME + ".xml");
-            Files.writeString(xmlFile, renderWildflyXml(effectiveName, launcher, wildflyHome, workDir));
-            log.info("Descritor WinSW do WildFly gravado em {}", xmlFile);
-
-            runOrThrow(List.of(wrapperExe.toString(), "install"), workDir,
-                    "Falha ao instalar serviço " + effectiveName + " via WinSW");
-
-            if (startAfterInstall) {
-                runOrThrow(List.of(wrapperExe.toString(), "start"), workDir,
-                        "Serviço " + effectiveName + " instalado, mas falhou ao iniciar");
-            }
+            installOrUpdateService(
+                    winswSource,
+                    workDir,
+                    WILDFLY_WRAPPER_NAME,
+                    effectiveName,
+                    renderWildflyXml(effectiveName, launcher, wildflyHome, workDir),
+                    startAfterInstall
+            );
         } catch (ServiceException e) {
             throw e;
         } catch (Exception e) {
             throw new ServiceException("Erro ao instalar serviço " + effectiveName + ": " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Instala ou reinstala um serviço WinSW de forma idempotente:
+     *   - Se o wrapper já existir no diretório (upgrade), para e desregistra a instância anterior
+     *     antes de substituir o binário do wrapper (evitando lock de arquivo em uso no Windows).
+     *   - Se `install` falhar porque o serviço já existia no SCM sem wrapper local, remove o
+     *     registro antigo via sc.exe e tenta novamente uma vez.
+     */
+    private void installOrUpdateService(Path winswSource, Path workDir, String wrapperName,
+                                        String serviceId, String xmlContent, boolean startAfterInstall)
+            throws ServiceException {
+        try {
+            Files.createDirectories(workDir);
+            Files.createDirectories(workDir.resolve("logs"));
+
+            Path existingWrapper = workDir.resolve(wrapperName + ".exe").toAbsolutePath().normalize();
+            if (Files.exists(existingWrapper)) {
+                log.info("Wrapper existente detectado em {} — parando/removendo registro anterior para upgrade idempotente",
+                        existingWrapper);
+                runBestEffort(List.of(existingWrapper.toString(), "stop"), workDir);
+                runBestEffort(List.of(existingWrapper.toString(), "uninstall"), workDir);
+            }
+
+            Path wrapperExe = prepareWrapperBinary(winswSource, workDir, wrapperName);
+            Path xmlFile = workDir.resolve(wrapperName + ".xml");
+            Files.writeString(xmlFile, xmlContent);
+            log.info("Descritor WinSW gravado em {}", xmlFile);
+
+            int rc = executor.execute(List.of(wrapperExe.toString(), "install"), workDir);
+            if (rc != 0) {
+                log.info("WinSW install retornou {} para {} — tentando limpeza de registro prévio e nova tentativa",
+                        rc, serviceId);
+                runBestEffort(List.of(wrapperExe.toString(), "stop"), workDir);
+                runBestEffort(List.of(wrapperExe.toString(), "uninstall"), workDir);
+                runBestEffort(List.of("sc", "stop", serviceId), workDir);
+                runBestEffort(List.of("sc", "delete", serviceId), workDir);
+                runOrThrow(List.of(wrapperExe.toString(), "install"), workDir,
+                        "Falha ao instalar serviço " + serviceId + " via WinSW");
+            }
+
+            if (startAfterInstall) {
+                runOrThrow(List.of(wrapperExe.toString(), "start"), workDir,
+                        "Serviço " + serviceId + " instalado, mas falhou ao iniciar");
+            }
+        } catch (ServiceException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new ServiceException("Erro ao instalar serviço " + serviceId + ": " + e.getMessage(), e);
+        }
+    }
+
+    private void runBestEffort(List<String> cmd, Path workDir) {
+        try {
+            executor.execute(cmd, workDir);
+        } catch (Exception e) {
+            log.debug("Comando best-effort ignorado ({}): {}", String.join(" ", cmd), e.getMessage());
         }
     }
 

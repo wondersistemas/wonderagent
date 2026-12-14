@@ -72,7 +72,7 @@ O comando gera `WonderAgentService.xml` (e `WildFlyService.xml` + `wildfly-servi
 STATE: 4 RUNNING
 ```
 
-Abra `http://127.0.0.1:9898` no navegador local do servidor para acompanhar status, logs e ações rápidas.
+Abra `http://127.0.0.1:9898` no navegador local do servidor (autenticando com o token gravado em `C:\ProgramData\WonderAgent\.ui-token`, ou executando `wonderagent.exe ui --open` como Administrador) para acompanhar status, logs e ações rápidas.
 
 ### 7. Confirmar no servidor central
 

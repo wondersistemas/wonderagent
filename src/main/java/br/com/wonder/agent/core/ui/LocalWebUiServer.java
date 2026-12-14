@@ -1,5 +1,6 @@
 package br.com.wonder.agent.core.ui;
 
+import br.com.wonder.agent.core.config.AgentConfigInitializer;
 import br.com.wonder.agent.core.db.DatabaseVersionReader;
 import br.com.wonder.agent.core.poll.AgentOrchestrator;
 import br.com.wonder.agent.core.provision.WildflyProvisioner;
@@ -46,17 +47,21 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
 /**
  * Painel Web local embutido (zero dependências extras — usa jdk.httpserver).
- * Escuta exclusivamente em 127.0.0.1 para oferecer diagnóstico, logs e ações com 1 clique
- * ao time de suporte/TI no servidor Windows sem expor porta externa.
+ * Escuta exclusivamente em 127.0.0.1 e exige autenticação via token persistido em
+ * {@code {agent.home}/.ui-token} com ACL restrita a SYSTEM e Administradores, impedindo
+ * acesso por usuários locais sem privilégio em servidores multiusuário (RDP/Terminal Server).
  */
 @Slf4j
 @ApplicationScoped
 public class LocalWebUiServer {
 
-    static final String CSRF_HEADER = "X-Wonder-Token";
+    public static final String AUTH_HEADER = "X-Wonder-Token";
+    public static final String UI_TOKEN_FILE_NAME = ".ui-token";
+    private static final Pattern VALID_TOKEN_PATTERN = Pattern.compile("^[0-9a-fA-F]{32,128}$");
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final DateTimeFormatter TS_FMT =
             DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault());
@@ -72,6 +77,7 @@ public class LocalWebUiServer {
     @Inject RuntimeDriver driver;
     @Inject WildflyProvisioner wildflyProvisioner;
     @Inject DatabaseVersionReader databaseVersionReader;
+    @Inject AgentConfigInitializer configInitializer;
 
     @ConfigProperty(name = "agent.client-id", defaultValue = "CONFIGURE-ME")
     String clientId;
@@ -105,7 +111,7 @@ public class LocalWebUiServer {
     private volatile ExecutorService actionExecutor;
     private volatile ExecutorService statusExecutor;
     private volatile int activePort = -1;
-    private volatile String csrfToken;
+    private volatile String uiAuthToken;
 
     private volatile StatusSnapshot cachedStatus;
     private final Object statusLock = new Object();
@@ -132,9 +138,7 @@ public class LocalWebUiServer {
     public synchronized boolean start(int port) {
         if (server != null) return true;
         try {
-            byte[] tokenBytes = new byte[32];
-            new SecureRandom().nextBytes(tokenBytes);
-            this.csrfToken = HexFormat.of().formatHex(tokenBytes);
+            this.uiAuthToken = loadOrCreateProtectedToken();
             this.cachedStatus = null;
 
             InetSocketAddress addr = new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port);
@@ -160,9 +164,9 @@ public class LocalWebUiServer {
             http.createContext("/api/status", this::handleStatus);
             http.createContext("/api/logs", this::handleLogs);
             http.createContext("/api/activity", this::handleActivity);
-            http.createContext("/api/actions/poll", ex -> handleAction(ex, "Verificar atualização",
+            http.createContext("/api/actions/poll", ex -> handleAction(ex, "Verificar atualização", true,
                     () -> orchestrator.pollNow(this::appendActivity)));
-            http.createContext("/api/actions/provision", ex -> handleAction(ex, "Provisionar WildFly", () -> {
+            http.createContext("/api/actions/provision", ex -> handleAction(ex, "Provisionar WildFly", false, () -> {
                 try {
                     boolean changed = wildflyProvisioner.ensureLatestVersion(this::appendActivity);
                     if (!changed) appendActivity("WildFly já está na versão mais recente.");
@@ -170,12 +174,12 @@ public class LocalWebUiServer {
                     appendActivity("ERRO no provisionamento: " + e.getMessage());
                 }
             }));
-            http.createContext("/api/actions/start", ex -> handleAction(ex, "Iniciar WildFly", () -> {
+            http.createContext("/api/actions/start", ex -> handleAction(ex, "Iniciar WildFly", false, () -> {
                 appendActivity("Iniciando WildFly...");
                 boolean ok = driver.start();
                 appendActivity(ok ? "WildFly iniciado com sucesso." : "ERRO: WildFly não confirmou RUNNING no timeout.");
             }));
-            http.createContext("/api/actions/stop", ex -> handleAction(ex, "Parar WildFly", () -> {
+            http.createContext("/api/actions/stop", ex -> handleAction(ex, "Parar WildFly", false, () -> {
                 appendActivity("Parando WildFly...");
                 if (driver.stop()) {
                     appendActivity("WildFly parado com sucesso.");
@@ -189,7 +193,8 @@ public class LocalWebUiServer {
             http.start();
             this.server = http;
             this.activePort = http.getAddress().getPort();
-            log.info("Painel web local disponível em http://127.0.0.1:{}", activePort);
+            log.info("Painel web local disponível em http://127.0.0.1:{} (token em {})",
+                    activePort, tokenFilePath().toAbsolutePath());
             return true;
         } catch (IOException e) {
             log.warn("Não foi possível iniciar painel web local na porta {}: {}", port, e.getMessage());
@@ -201,8 +206,30 @@ public class LocalWebUiServer {
         return activePort;
     }
 
-    String getCsrfToken() {
-        return csrfToken;
+    public Path tokenFilePath() {
+        return Path.of(agentHome, UI_TOKEN_FILE_NAME);
+    }
+
+    String getAuthToken() {
+        return uiAuthToken;
+    }
+
+    private String loadOrCreateProtectedToken() throws IOException {
+        Path tokenFile = tokenFilePath().toAbsolutePath().normalize();
+        AgentConfigInitializer aclHelper = configInitializer != null ? configInitializer : new AgentConfigInitializer();
+        if (Files.isRegularFile(tokenFile)) {
+            String existing = Files.readString(tokenFile, StandardCharsets.UTF_8).trim();
+            if (VALID_TOKEN_PATTERN.matcher(existing).matches()) {
+                aclHelper.restrictSecretFilePermissions(tokenFile);
+                return existing;
+            }
+        }
+        byte[] tokenBytes = new byte[32];
+        new SecureRandom().nextBytes(tokenBytes);
+        String generated = HexFormat.of().formatHex(tokenBytes);
+        AgentConfigInitializer.writeRestrictedTextFile(tokenFile, generated + "\n");
+        aclHelper.restrictSecretFilePermissions(tokenFile);
+        return generated;
     }
 
     void onShutdown(@Observes ShutdownEvent event) {
@@ -240,8 +267,8 @@ public class LocalWebUiServer {
             sendText(ex, 404, "text/plain", "Not Found");
             return;
         }
-        String html = DASHBOARD_HTML.replace("__CSRF_TOKEN__", csrfToken != null ? csrfToken : "");
-        sendText(ex, 200, "text/html; charset=utf-8", html);
+        // HTML estático não embute segredo nem dados sensíveis: o token deve vir de .ui-token (ACL Admin/SYSTEM)
+        sendText(ex, 200, "text/html; charset=utf-8", DASHBOARD_HTML);
     }
 
     private void handleStatus(HttpExchange ex) throws IOException {
@@ -250,11 +277,17 @@ public class LocalWebUiServer {
             sendJson(ex, 405, Map.of("error", "Method Not Allowed"));
             return;
         }
+        if (!requireAuthenticated(ex)) return;
 
         Map<String, Object> basePayload = resolveStatusSnapshotNonBlocking();
         Map<String, Object> payload = new LinkedHashMap<>(basePayload);
-        payload.put("busy", actionBusy.get());
-        payload.put("currentAction", currentAction);
+        boolean orchestratorBusy = orchestrator != null && orchestrator.isBusy();
+        boolean busy = actionBusy.get() || orchestratorBusy;
+        String activeLabel = currentAction != null
+                ? currentAction
+                : (orchestratorBusy ? "Ciclo automático de poll/deploy" : null);
+        payload.put("busy", busy);
+        payload.put("currentAction", activeLabel);
 
         sendJson(ex, 200, payload);
     }
@@ -361,6 +394,8 @@ public class LocalWebUiServer {
             sendJson(ex, 405, Map.of("error", "Method Not Allowed"));
             return;
         }
+        if (!requireAuthenticated(ex)) return;
+
         int maxLines = parseLinesParam(ex.getRequestURI().getQuery(), 200);
         Path logFile = Path.of(agentHome, "logs", "agent.log");
         List<String> lines = tailLines(logFile, maxLines);
@@ -377,18 +412,26 @@ public class LocalWebUiServer {
             sendJson(ex, 405, Map.of("error", "Method Not Allowed"));
             return;
         }
+        if (!requireAuthenticated(ex)) return;
+
         List<String> snapshot;
         synchronized (activityLog) {
             snapshot = new ArrayList<>(activityLog);
         }
+        boolean orchestratorBusy = orchestrator != null && orchestrator.isBusy();
+        boolean busy = actionBusy.get() || orchestratorBusy;
+        String activeLabel = currentAction != null
+                ? currentAction
+                : (orchestratorBusy ? "Ciclo automático de poll/deploy" : null);
         Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("busy", actionBusy.get());
-        payload.put("currentAction", currentAction);
+        payload.put("busy", busy);
+        payload.put("currentAction", activeLabel);
         payload.put("lines", snapshot);
         sendJson(ex, 200, payload);
     }
 
-    private void handleAction(HttpExchange ex, String label, Runnable task) throws IOException {
+    private void handleAction(HttpExchange ex, String label, boolean taskManagesOrchestratorLock, Runnable task)
+            throws IOException {
         if (!requireValidHost(ex, true)) return;
         if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
             sendJson(ex, 405, Map.of("error", "Method Not Allowed"));
@@ -398,8 +441,10 @@ public class LocalWebUiServer {
             sendJson(ex, 403, Map.of("error", "Forbidden origin"));
             return;
         }
-        if (!hasValidCsrfToken(ex)) {
-            sendJson(ex, 403, Map.of("error", "Invalid or missing CSRF token"));
+        if (!requireAuthenticated(ex)) return;
+
+        if (orchestrator != null && orchestrator.isBusy()) {
+            sendJson(ex, 409, Map.of("error", "Já existe um ciclo de poll/deploy em execução no orquestrador."));
             return;
         }
         if (!actionBusy.compareAndSet(false, true)) {
@@ -410,8 +455,17 @@ public class LocalWebUiServer {
         appendActivity("▶ Iniciando: " + label);
         actionExecutor.submit(() -> {
             try {
-                task.run();
-                appendActivity("✓ Concluído: " + label);
+                if (taskManagesOrchestratorLock || orchestrator == null) {
+                    task.run();
+                    appendActivity("✓ Concluído: " + label);
+                } else {
+                    boolean ran = orchestrator.tryRunExclusive(task);
+                    if (ran) {
+                        appendActivity("✓ Concluído: " + label);
+                    } else {
+                        appendActivity("⚠ Cancelado: orquestrador iniciou um ciclo automático simultâneo.");
+                    }
+                }
             } catch (Exception e) {
                 log.error("Erro na ação '{}' via painel web", label, e);
                 appendActivity("✗ Erro em " + label + ": " + e.getMessage());
@@ -436,6 +490,17 @@ public class LocalWebUiServer {
         return false;
     }
 
+    private boolean requireAuthenticated(HttpExchange ex) throws IOException {
+        if (hasValidAuthToken(ex)) {
+            return true;
+        }
+        sendJson(ex, 401, Map.of(
+                "error",
+                "Autenticação local obrigatória. Informe o token administrativo gravado em .ui-token (ou abra com 'wonderagent ui --open' como Administrador)."
+        ));
+        return false;
+    }
+
     private boolean isValidHost(HttpExchange ex) {
         String host = ex.getRequestHeaders().getFirst("Host");
         if (host == null || host.isBlank()) return false;
@@ -452,9 +517,9 @@ public class LocalWebUiServer {
                 || trimmed.equalsIgnoreCase("http://localhost:" + activePort);
     }
 
-    private boolean hasValidCsrfToken(HttpExchange ex) {
-        String expected = this.csrfToken;
-        String provided = ex.getRequestHeaders().getFirst(CSRF_HEADER);
+    private boolean hasValidAuthToken(HttpExchange ex) {
+        String expected = this.uiAuthToken;
+        String provided = ex.getRequestHeaders().getFirst(AUTH_HEADER);
         if (expected == null || provided == null || provided.isBlank()) {
             return false;
         }
@@ -593,73 +658,136 @@ public class LocalWebUiServer {
                 button.sec { background:#334155; }
                 button.danger { background:#dc2626; }
                 button:disabled { opacity:.5; cursor:not-allowed; }
+                input[type="password"] { background:#020617; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:10px 12px; font-size:13px; min-width:300px; flex:1; }
                 pre { background:#020617; border:1px solid var(--border); border-radius:8px; padding:12px; max-height:340px; overflow:auto; font-size:12px; line-height:1.45; margin:8px 0 0; white-space:pre-wrap; word-break:break-word; }
                 .row { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
                 .kv { display:grid; grid-template-columns:180px 1fr; gap:6px 12px; font-size:13px; margin-top:10px; }
                 .kv dt { color:var(--muted); }
                 .kv dd { margin:0; word-break:break-all; }
+                .hidden { display:none !important; }
               </style>
             </head>
             <body>
               <header>
                 <div>
                   <h1>WonderAgent — Painel Local</h1>
-                  <div class="sub" id="clientInfo">Carregando...</div>
+                  <div class="sub" id="clientInfo">Autenticação administrativa necessária</div>
                 </div>
-                <div>
+                <div class="row">
                   <span id="stateBadge" class="badge warn">...</span>
                   <span id="healthBadge" class="badge warn">...</span>
+                  <button class="sec hidden" id="btnLogout" onclick="logout()" style="padding:6px 10px;font-size:12px;">Sair</button>
                 </div>
               </header>
               <main>
-                <div class="grid">
-                  <div class="card"><div class="label">Estado WildFly</div><div class="val" id="runtimeState">-</div><div class="sub" id="serviceMode">-</div></div>
-                  <div class="card"><div class="label">Versão WAR</div><div class="val" id="installedVersion">-</div><div class="sub" id="healthDetails">-</div></div>
-                  <div class="card"><div class="label">Versão Banco (Oracle)</div><div class="val" id="dbVersion">-</div><div class="sub">gerenciador.id_versaodb</div></div>
-                  <div class="card"><div class="label">Versão Agente</div><div class="val" id="agentVersion">-</div><div class="sub" id="pollInterval">-</div></div>
+                <div class="card hidden" id="authCard">
+                  <div class="label">Autenticação Local (Administrador)</div>
+                  <p class="sub" style="margin:8px 0 12px;font-size:13px;">
+                    Informe o token administrativo gravado em <code>C:\\ProgramData\\WonderAgent\\.ui-token</code>
+                    (acessível apenas a Administradores) ou abra o painel executando
+                    <code>wonderagent.exe ui --open</code> em um prompt elevado.
+                  </p>
+                  <div class="actions">
+                    <input type="password" id="tokenInput" placeholder="Cole o token de .ui-token" onkeydown="if(event.key==='Enter')saveToken()" />
+                    <button onclick="saveToken()">Entrar</button>
+                  </div>
+                  <div class="sub" id="authError" style="color:#fca5a5;margin-top:8px;"></div>
                 </div>
 
-                <div class="card">
-                  <div class="row">
-                    <div class="label">Ações Rápidas</div>
-                    <div class="sub" id="busyLabel">Pronto</div>
+                <div id="dashboardContent" class="hidden" style="display:grid;gap:16px;">
+                  <div class="grid">
+                    <div class="card"><div class="label">Estado WildFly</div><div class="val" id="runtimeState">-</div><div class="sub" id="serviceMode">-</div></div>
+                    <div class="card"><div class="label">Versão WAR</div><div class="val" id="installedVersion">-</div><div class="sub" id="healthDetails">-</div></div>
+                    <div class="card"><div class="label">Versão Banco (Oracle)</div><div class="val" id="dbVersion">-</div><div class="sub">gerenciador.id_versaodb</div></div>
+                    <div class="card"><div class="label">Versão Agente</div><div class="val" id="agentVersion">-</div><div class="sub" id="pollInterval">-</div></div>
                   </div>
-                  <div class="actions" style="margin-top:12px;">
-                    <button onclick="runAction('/api/actions/poll')" id="btnPoll">Verificar Atualização Agora</button>
-                    <button class="sec" onclick="runAction('/api/actions/provision')" id="btnProv">Provisionar WildFly</button>
-                    <button class="sec" onclick="runAction('/api/actions/start')" id="btnStart">Iniciar WildFly</button>
-                    <button class="danger" onclick="runAction('/api/actions/stop')" id="btnStop">Parar WildFly</button>
-                    <button class="sec" onclick="refreshAll()">Atualizar Painel</button>
-                  </div>
-                  <pre id="activityBox">Nenhuma ação executada nesta sessão.</pre>
-                </div>
 
-                <div class="card">
-                  <div class="row">
-                    <div class="label">Logs do Agente (<span id="logPath">-</span>)</div>
-                    <button class="sec" onclick="loadLogs()" style="padding:6px 10px;font-size:12px;">Recarregar Logs</button>
+                  <div class="card">
+                    <div class="row">
+                      <div class="label">Ações Rápidas</div>
+                      <div class="sub" id="busyLabel">Pronto</div>
+                    </div>
+                    <div class="actions" style="margin-top:12px;">
+                      <button onclick="runAction('/api/actions/poll')" id="btnPoll">Verificar Atualização Agora</button>
+                      <button class="sec" onclick="runAction('/api/actions/provision')" id="btnProv">Provisionar WildFly</button>
+                      <button class="sec" onclick="runAction('/api/actions/start')" id="btnStart">Iniciar WildFly</button>
+                      <button class="danger" onclick="runAction('/api/actions/stop')" id="btnStop">Parar WildFly</button>
+                      <button class="sec" onclick="refreshAll()">Atualizar Painel</button>
+                    </div>
+                    <pre id="activityBox">Nenhuma ação executada nesta sessão.</pre>
                   </div>
-                  <pre id="logBox">Carregando logs...</pre>
-                </div>
 
-                <div class="card">
-                  <div class="label">Configuração Ativa (somente leitura)</div>
-                  <dl class="kv">
-                    <dt>Client ID</dt><dd id="cfgClient">-</dd>
-                    <dt>Servidor Central</dt><dd id="cfgCentral">-</dd>
-                    <dt>Diretório do Agente</dt><dd id="cfgHome">-</dd>
-                    <dt>WildFly Home</dt><dd id="cfgWf">-</dd>
-                  </dl>
+                  <div class="card">
+                    <div class="row">
+                      <div class="label">Logs do Agente (<span id="logPath">-</span>)</div>
+                      <button class="sec" onclick="loadLogs()" style="padding:6px 10px;font-size:12px;">Recarregar Logs</button>
+                    </div>
+                    <pre id="logBox">Carregando logs...</pre>
+                  </div>
+
+                  <div class="card">
+                    <div class="label">Configuração Ativa (somente leitura)</div>
+                    <dl class="kv">
+                      <dt>Client ID</dt><dd id="cfgClient">-</dd>
+                      <dt>Servidor Central</dt><dd id="cfgCentral">-</dd>
+                      <dt>Diretório do Agente</dt><dd id="cfgHome">-</dd>
+                      <dt>WildFly Home</dt><dd id="cfgWf">-</dd>
+                    </dl>
+                  </div>
                 </div>
               </main>
               <script>
-                const CSRF_TOKEN = '__CSRF_TOKEN__';
+                const STORAGE_KEY = 'wonderagent_ui_token';
+                (function bootstrapHashToken() {
+                  if (window.location.hash && window.location.hash.startsWith('#token=')) {
+                    const tok = decodeURIComponent(window.location.hash.substring('#token='.length)).trim();
+                    if (tok) localStorage.setItem(STORAGE_KEY, tok);
+                    history.replaceState(null, '', window.location.pathname);
+                  }
+                })();
+
+                function getToken() { return (localStorage.getItem(STORAGE_KEY) || '').trim(); }
+                function showAuth(errMsg) {
+                  document.getElementById('authCard').classList.remove('hidden');
+                  document.getElementById('dashboardContent').classList.add('hidden');
+                  document.getElementById('btnLogout').classList.add('hidden');
+                  document.getElementById('authError').textContent = errMsg || '';
+                }
+                function showDashboard() {
+                  document.getElementById('authCard').classList.add('hidden');
+                  document.getElementById('dashboardContent').classList.remove('hidden');
+                  document.getElementById('btnLogout').classList.remove('hidden');
+                }
+                async function saveToken() {
+                  const val = document.getElementById('tokenInput').value.trim();
+                  if (!val) return;
+                  localStorage.setItem(STORAGE_KEY, val);
+                  document.getElementById('tokenInput').value = '';
+                  await refreshAll();
+                }
+                function logout() {
+                  localStorage.removeItem(STORAGE_KEY);
+                  showAuth('');
+                }
+                async function apiFetch(url, opts = {}) {
+                  const tok = getToken();
+                  if (!tok) { showAuth(''); return null; }
+                  const headers = Object.assign({}, opts.headers || {}, { 'X-Wonder-Token': tok });
+                  const r = await fetch(url, Object.assign({}, opts, { headers }));
+                  if (r.status === 401) {
+                    showAuth('Token inválido ou expirado. Verifique o arquivo .ui-token.');
+                    return null;
+                  }
+                  showDashboard();
+                  return r;
+                }
                 function setBadge(el, text, cls) { el.textContent = text; el.className = 'badge ' + cls; }
                 function setButtonsDisabled(disabled) {
                   ['btnPoll','btnProv','btnStart','btnStop'].forEach(id => document.getElementById(id).disabled = disabled);
                 }
                 async function loadStatus() {
-                  const r = await fetch('/api/status');
+                  const r = await apiFetch('/api/status');
+                  if (!r) return;
                   const d = await r.json();
                   document.getElementById('clientInfo').textContent = `Client: ${d.clientId} • Atualizado às ${new Date(d.timestamp).toLocaleTimeString()}`;
                   document.getElementById('runtimeState').textContent = d.runtimeState;
@@ -680,7 +808,8 @@ public class LocalWebUiServer {
                   setButtonsDisabled(!!d.busy);
                 }
                 async function loadActivity() {
-                  const r = await fetch('/api/activity');
+                  const r = await apiFetch('/api/activity');
+                  if (!r) return;
                   const d = await r.json();
                   const box = document.getElementById('activityBox');
                   box.textContent = d.lines && d.lines.length ? d.lines.join('\\n') : 'Nenhuma ação executada nesta sessão.';
@@ -689,7 +818,8 @@ public class LocalWebUiServer {
                   document.getElementById('busyLabel').textContent = d.busy ? ('Executando: ' + d.currentAction) : 'Pronto';
                 }
                 async function loadLogs() {
-                  const r = await fetch('/api/logs?lines=200');
+                  const r = await apiFetch('/api/logs?lines=200');
+                  if (!r) return;
                   const d = await r.json();
                   document.getElementById('logPath').textContent = d.path;
                   const box = document.getElementById('logBox');
@@ -698,20 +828,21 @@ public class LocalWebUiServer {
                 }
                 async function runAction(url) {
                   setButtonsDisabled(true);
-                  const r = await fetch(url, {
-                    method: 'POST',
-                    headers: { 'X-Wonder-Token': CSRF_TOKEN }
-                  });
+                  const r = await apiFetch(url, { method: 'POST' });
+                  if (!r) return;
                   if (!r.ok) {
                     const err = await r.json().catch(() => ({}));
                     alert(err.error || ('Falha HTTP ' + r.status));
                   }
                   await loadActivity();
                 }
-                async function refreshAll() { await Promise.all([loadStatus(), loadActivity(), loadLogs()]); }
+                async function refreshAll() {
+                  if (!getToken()) { showAuth(''); return; }
+                  await Promise.all([loadStatus(), loadActivity(), loadLogs()]);
+                }
                 refreshAll();
-                setInterval(() => { loadActivity(); }, 3000);
-                setInterval(() => { loadStatus(); }, 10000);
+                setInterval(() => { if (getToken()) loadActivity(); }, 3000);
+                setInterval(() => { if (getToken()) loadStatus(); }, 10000);
               </script>
             </body>
             </html>

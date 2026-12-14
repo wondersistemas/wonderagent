@@ -147,7 +147,7 @@ Para e remove o serviço Windows WonderAgent (e opcionalmente WildFly) via WinSW
 | `--wildfly-service-name` | `WildFly` | Nome do serviço Windows do WildFly |
 
 ### `ui`
-Inicia o painel web local em `http://127.0.0.1:<porta>` em modo interativo (loopback apenas) para diagnóstico, visualização de logs e ações rápidas.
+Inicia o painel web local em `http://127.0.0.1:<porta>` em modo interativo (loopback apenas, protegido pelo token administrativo em `{agent.home}\.ui-token`) para diagnóstico, visualização de logs e ações rápidas. Se o serviço Windows já estiver escutando na porta, `--open` (executado como Administrador) abre o navegador já autenticado.
 ```
 > wonderagent.exe ui --open
 > wonderagent.exe ui --port 9898

@@ -1,5 +1,6 @@
 package br.com.wonder.agent.core.ui;
 
+import br.com.wonder.agent.core.config.AgentConfigInitializer;
 import br.com.wonder.agent.core.db.DatabaseVersionReader;
 import br.com.wonder.agent.core.poll.AgentOrchestrator;
 import br.com.wonder.agent.core.provision.WildflyProvisioner;
@@ -25,11 +26,14 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
 import java.util.List;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -55,6 +59,7 @@ class LocalWebUiServerTest {
         setField(uiServer, "driver", driver);
         setField(uiServer, "wildflyProvisioner", wildflyProvisioner);
         setField(uiServer, "databaseVersionReader", databaseVersionReader);
+        setField(uiServer, "configInitializer", new AgentConfigInitializer());
         setField(uiServer, "clientId", "cliente-teste");
         setField(uiServer, "agentVersion", "1.0.0");
         setField(uiServer, "centralUrl", "https://deploy.wonder.com.br");
@@ -75,26 +80,49 @@ class LocalWebUiServerTest {
     }
 
     @Test
-    void getIndex_retornaHtmlDoPainelComCsrfTokenEmbutido() throws Exception {
+    void getIndex_naoVazaTokenNoHtmlEGravaUiTokenComPermissaoRestrita() throws Exception {
         HttpResponse<String> resp = http.send(
                 HttpRequest.newBuilder(uri("/")).GET().build(),
                 HttpResponse.BodyHandlers.ofString());
 
         assertThat(resp.statusCode()).isEqualTo(200);
         assertThat(resp.body()).contains("WonderAgent — Painel Local");
-        assertThat(resp.body()).contains(uiServer.getCsrfToken());
-        assertThat(resp.body()).doesNotContain("__CSRF_TOKEN__");
+        // Segredo administrativo NÃO pode estar no HTML público (evita leitura por usuário RDP comum)
+        assertThat(resp.body()).doesNotContain(uiServer.getAuthToken());
+
+        Path tokenFile = uiServer.tokenFilePath();
+        assertThat(tokenFile).exists();
+        assertThat(Files.readString(tokenFile).trim()).isEqualTo(uiServer.getAuthToken());
+        if (Files.getFileAttributeView(tokenFile, PosixFileAttributeView.class) != null) {
+            assertThat(Files.getPosixFilePermissions(tokenFile)).containsExactlyInAnyOrder(
+                    PosixFilePermission.OWNER_READ,
+                    PosixFilePermission.OWNER_WRITE
+            );
+        }
     }
 
     @Test
-    void getStatus_retornaJsonComEstadoVersaoEDbVersionEReutilizaCacheDentroDoTtl() throws Exception {
+    void getStatusELogs_semTokenAdministrativo_retorna401() throws Exception {
+        HttpResponse<String> statusResp = http.send(
+                HttpRequest.newBuilder(uri("/api/status")).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(statusResp.statusCode()).isEqualTo(401);
+
+        HttpResponse<String> logsResp = http.send(
+                HttpRequest.newBuilder(uri("/api/logs")).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(logsResp.statusCode()).isEqualTo(401);
+    }
+
+    @Test
+    void getStatus_comTokenValido_retornaJsonEReutilizaCacheDentroDoTtl() throws Exception {
         when(driver.detectState()).thenReturn(RuntimeState.RUNNING);
         when(driver.getInstalledVersion()).thenReturn("1.42.3");
         when(driver.healthCheck()).thenReturn(HealthStatus.ok());
         when(databaseVersionReader.readDbVersion()).thenReturn(Optional.of("42"));
 
         HttpResponse<String> resp = http.send(
-                HttpRequest.newBuilder(uri("/api/status")).GET().build(),
+                authenticatedGet("/api/status"),
                 HttpResponse.BodyHandlers.ofString());
 
         assertThat(resp.statusCode()).isEqualTo(200);
@@ -104,9 +132,8 @@ class LocalWebUiServerTest {
         assertThat(resp.body()).contains("\"dbVersion\":\"42\"");
         assertThat(resp.body()).contains("\"healthy\":true");
 
-        // Segunda chamada imediata usa o snapshot em cache sem acionar healthCheck() de novo
         HttpResponse<String> resp2 = http.send(
-                HttpRequest.newBuilder(uri("/api/status")).GET().build(),
+                authenticatedGet("/api/status"),
                 HttpResponse.BodyHandlers.ofString());
         assertThat(resp2.statusCode()).isEqualTo(200);
         verify(driver, times(1)).healthCheck();
@@ -124,7 +151,7 @@ class LocalWebUiServerTest {
         Files.writeString(logFile, sb.toString(), StandardCharsets.UTF_8);
 
         HttpResponse<String> resp = http.send(
-                HttpRequest.newBuilder(uri("/api/logs?lines=20")).GET().build(),
+                authenticatedGet("/api/logs?lines=20"),
                 HttpResponse.BodyHandlers.ofString());
 
         assertThat(resp.statusCode()).isEqualTo(200);
@@ -138,11 +165,11 @@ class LocalWebUiServerTest {
     }
 
     @Test
-    void postPoll_comOriginLocalETokenCsrf_executaPollNowDeFormaAssincrona() throws Exception {
+    void postPoll_comOriginLocalETokenAdmin_executaPollNowDeFormaAssincrona() throws Exception {
         HttpResponse<String> resp = http.send(
                 HttpRequest.newBuilder(uri("/api/actions/poll"))
                         .header("Origin", "http://127.0.0.1:" + uiServer.getActivePort())
-                        .header(LocalWebUiServer.CSRF_HEADER, uiServer.getCsrfToken())
+                        .header(LocalWebUiServer.AUTH_HEADER, uiServer.getAuthToken())
                         .POST(HttpRequest.BodyPublishers.noBody())
                         .build(),
                 HttpResponse.BodyHandlers.ofString());
@@ -152,35 +179,71 @@ class LocalWebUiServerTest {
     }
 
     @Test
-    void postAction_semOriginOuComOriginExternoOuSemTokenCsrf_retorna403() throws Exception {
-        // 1. Origin externo
+    void postStop_quandoOrchestratorJaEmPoll_retorna409ENaoParaWildflyNoMeioDoDeploy() throws Exception {
+        when(orchestrator.isBusy()).thenReturn(true);
+
+        HttpResponse<String> resp = http.send(
+                HttpRequest.newBuilder(uri("/api/actions/stop"))
+                        .header("Origin", "http://127.0.0.1:" + uiServer.getActivePort())
+                        .header(LocalWebUiServer.AUTH_HEADER, uiServer.getAuthToken())
+                        .POST(HttpRequest.BodyPublishers.noBody())
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+
+        assertThat(resp.statusCode()).isEqualTo(409);
+        verify(driver, never()).stop();
+    }
+
+    @Test
+    void postStart_adquireLockExclusivoDoOrchestrator() throws Exception {
+        when(orchestrator.isBusy()).thenReturn(false);
+        when(orchestrator.tryRunExclusive(any())).thenAnswer(inv -> {
+            Runnable r = inv.getArgument(0);
+            r.run();
+            return true;
+        });
+        when(driver.start()).thenReturn(true);
+
+        HttpResponse<String> resp = http.send(
+                HttpRequest.newBuilder(uri("/api/actions/start"))
+                        .header("Origin", "http://127.0.0.1:" + uiServer.getActivePort())
+                        .header(LocalWebUiServer.AUTH_HEADER, uiServer.getAuthToken())
+                        .POST(HttpRequest.BodyPublishers.noBody())
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+
+        assertThat(resp.statusCode()).isEqualTo(202);
+        verify(driver, timeout(2000)).start();
+        verify(orchestrator).tryRunExclusive(any());
+    }
+
+    @Test
+    void postAction_semOriginOuComOriginExternoOuSemToken_rejeitaRequisicao() throws Exception {
         HttpResponse<String> externalOrigin = http.send(
                 HttpRequest.newBuilder(uri("/api/actions/poll"))
                         .header("Origin", "https://evil.example.com")
-                        .header(LocalWebUiServer.CSRF_HEADER, uiServer.getCsrfToken())
+                        .header(LocalWebUiServer.AUTH_HEADER, uiServer.getAuthToken())
                         .POST(HttpRequest.BodyPublishers.noBody())
                         .build(),
                 HttpResponse.BodyHandlers.ofString());
         assertThat(externalOrigin.statusCode()).isEqualTo(403);
 
-        // 2. Origin ausente
         HttpResponse<String> missingOrigin = http.send(
                 HttpRequest.newBuilder(uri("/api/actions/poll"))
-                        .header(LocalWebUiServer.CSRF_HEADER, uiServer.getCsrfToken())
+                        .header(LocalWebUiServer.AUTH_HEADER, uiServer.getAuthToken())
                         .POST(HttpRequest.BodyPublishers.noBody())
                         .build(),
                 HttpResponse.BodyHandlers.ofString());
         assertThat(missingOrigin.statusCode()).isEqualTo(403);
 
-        // 3. Token CSRF ausente ou inválido
-        HttpResponse<String> badCsrf = http.send(
+        HttpResponse<String> badToken = http.send(
                 HttpRequest.newBuilder(uri("/api/actions/poll"))
                         .header("Origin", "http://127.0.0.1:" + uiServer.getActivePort())
-                        .header(LocalWebUiServer.CSRF_HEADER, "token-invalido")
+                        .header(LocalWebUiServer.AUTH_HEADER, "token-invalido")
                         .POST(HttpRequest.BodyPublishers.noBody())
                         .build(),
                 HttpResponse.BodyHandlers.ofString());
-        assertThat(badCsrf.statusCode()).isEqualTo(403);
+        assertThat(badToken.statusCode()).isEqualTo(401);
     }
 
     @Test
@@ -198,6 +261,13 @@ class LocalWebUiServerTest {
             String statusLine = reader.readLine();
             assertThat(statusLine).contains("403");
         }
+    }
+
+    private HttpRequest authenticatedGet(String path) {
+        return HttpRequest.newBuilder(uri(path))
+                .header(LocalWebUiServer.AUTH_HEADER, uiServer.getAuthToken())
+                .GET()
+                .build();
     }
 
     private URI uri(String path) {

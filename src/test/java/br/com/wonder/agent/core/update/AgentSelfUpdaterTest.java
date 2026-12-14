@@ -140,11 +140,88 @@ class AgentSelfUpdaterTest {
 
         Path scriptPath = tempDir.resolve("downloads").resolve("apply-agent-update.ps1");
         assertThat(scriptPath).exists();
-        String script = Files.readString(scriptPath);
+        byte[] rawBytes = Files.readAllBytes(scriptPath);
+        // Garante UTF-8 BOM (EF BB BF) para compatibilidade com Windows PowerShell 5.1
+        assertThat(rawBytes).startsWith((byte) 0xEF, (byte) 0xBB, (byte) 0xBF);
+
+        String script = Files.readString(scriptPath, StandardCharsets.UTF_8);
         assertThat(script).contains("Backup criado");
         assertThat(script).contains("iniciando rollback");
+        assertThat(script).doesNotContain("—");
         assertThat(script).contains("WonderAgentService.exe");
         assertThat(script).contains(targetExe.toAbsolutePath().toString());
+    }
+
+    @Test
+    void renderUpdateScript_comCaminhosAscii_geraTemplate100PorCentoAscii() {
+        String rendered = AgentSelfUpdater.renderUpdateScript(
+                Path.of("C:/ProgramData/WonderAgent/wonderagent.exe"),
+                Path.of("C:/ProgramData/WonderAgent/downloads/wonderagent-1.2.0.exe"),
+                Path.of("C:/ProgramData/WonderAgent"),
+                Path.of("C:/ProgramData/WonderAgent/logs/self-update.log"),
+                "WonderAgent",
+                1234L
+        );
+        assertThat(rendered.chars().allMatch(ch -> ch < 128))
+                .as("Template PowerShell deve ser estritamente ASCII para evitar mojibake em CP1252")
+                .isTrue();
+    }
+
+    @Test
+    void applyUpdate_semSha256ComRedirectParaOutraOrigem_recusaAtualizacao() throws Exception {
+        server.createContext("/redir-no-sha.exe", ex -> {
+            ex.getResponseHeaders().set("Location", "http://127.0.0.1:" + externalPort + "/untrusted.exe");
+            ex.sendResponseHeaders(302, -1);
+            ex.close();
+        });
+        byte[] payload = "MZ-untrusted".getBytes(StandardCharsets.UTF_8);
+        externalServer.createContext("/untrusted.exe", ex -> {
+            ex.sendResponseHeaders(200, payload.length);
+            ex.getResponseBody().write(payload);
+            ex.getResponseBody().close();
+        });
+
+        Path targetExe = tempDir.resolve("wonderagent.exe");
+        Files.writeString(targetExe, "old-binary");
+
+        List<List<String>> launched = new ArrayList<>();
+        AgentSelfUpdater updater = configuredUpdater(launched, true);
+        setField(updater, "centralUrl", "http://127.0.0.1:" + port);
+
+        assertThatThrownBy(() -> updater.applyUpdate(
+                "manual",
+                "http://127.0.0.1:" + port + "/redir-no-sha.exe",
+                null,
+                targetExe,
+                msg -> {}))
+                .isInstanceOf(AgentSelfUpdater.SelfUpdateException.class)
+                .hasMessageContaining("redirecionamento para origem não confiável");
+        assertThat(launched).isEmpty();
+    }
+
+    @Test
+    void checkAndApply_quandoProbeVersionRetornaVazio_falhaENaoDisparaScript() throws Exception {
+        byte[] payload = "MZ-silent-binary".getBytes(StandardCharsets.UTF_8);
+        server.createContext("/silent.exe", ex -> {
+            ex.sendResponseHeaders(200, payload.length);
+            ex.getResponseBody().write(payload);
+            ex.getResponseBody().close();
+        });
+        Path tmp = tempDir.resolve("silent.bin");
+        Files.write(tmp, payload);
+        String sha = AgentSelfUpdater.sha256(tmp);
+        Files.writeString(tempDir.resolve("wonderagent.exe"), "old-binary");
+
+        List<List<String>> launched = new ArrayList<>();
+        AgentSelfUpdater updater = new AgentSelfUpdater(launched::add, (exe, dir) -> "", Clock.systemUTC(), true);
+        configureFields(updater);
+
+        DesiredState desired = new DesiredState(
+                "wnfe", "2.0.0", "http://repo/wnfe.war", "wildfly", null, null,
+                "1.2.0", "http://127.0.0.1:" + port + "/silent.exe", sha);
+
+        assertThat(updater.checkAndApply(desired, msg -> {})).isFalse();
+        assertThat(launched).isEmpty();
     }
 
     @Test

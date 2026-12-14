@@ -75,6 +75,11 @@ public class WildflyDriver implements RuntimeDriver {
     @ConfigProperty(name = "driver.wildfly.service-name", defaultValue = "WildFly")
     String serviceName = "WildFly";
 
+    private static final int WINDOWS_PID_PROBE_TIMEOUT_SECONDS = 8;
+    private static final long WINDOWS_NEGATIVE_PID_CACHE_TTL_MS = 10_000L;
+    private volatile long cachedWindowsPid = -1L;
+    private volatile long lastNegativeWindowsPidProbeMs = 0L;
+
     @Override
     public String getRuntimeType() {
         return "wildfly";
@@ -176,6 +181,7 @@ public class WildflyDriver implements RuntimeDriver {
 
     @Override
     public boolean start() {
+        invalidateWindowsPidCache();
         if (!serviceMode && !Files.exists(Path.of(wildflyHome, "jboss-modules.jar"))) {
             log.error("WildFly não encontrado em {} — execute 'provision' antes de fazer deploy", wildflyHome);
             return false;
@@ -223,6 +229,7 @@ public class WildflyDriver implements RuntimeDriver {
 
     @Override
     public boolean stop() {
+        invalidateWindowsPidCache();
         log.info("Parando WildFly (timeout={}s, serviceMode={})", stopTimeoutSeconds, serviceMode);
         try {
             if (serviceMode) {
@@ -247,6 +254,7 @@ public class WildflyDriver implements RuntimeDriver {
 
     @Override
     public boolean forceKill() {
+        invalidateWindowsPidCache();
         OptionalLong pid = findWildflyPid();
         if (pid.isEmpty()) {
             // ProcessHandle.allProcesses() pode não enxergar a command line no Windows —
@@ -284,32 +292,55 @@ public class WildflyDriver implements RuntimeDriver {
      * até Windows Server 2025 / Windows 11 24H2 (onde wmic foi removido).
      * Mantém fallback para wmic caso PowerShell falhe em ambientes legados.
      */
+    void invalidateWindowsPidCache() {
+        cachedWindowsPid = -1L;
+        lastNegativeWindowsPidProbeMs = 0L;
+    }
+
     private OptionalLong findWildflyPidOnWindows() {
         if (isLinux()) return OptionalLong.empty();
+
+        long cached = cachedWindowsPid;
+        if (cached > 0) {
+            boolean stillAlive = ProcessHandle.of(cached).map(ProcessHandle::isAlive).orElse(false);
+            if (stillAlive) {
+                return OptionalLong.of(cached);
+            }
+            cachedWindowsPid = -1L;
+        }
+
+        long now = System.currentTimeMillis();
+        if (now - lastNegativeWindowsPidProbeMs < WINDOWS_NEGATIVE_PID_CACHE_TTL_MS && !isManagementPortOpen()) {
+            return OptionalLong.empty();
+        }
+
         OptionalLong cimPid = findWildflyPidViaCim();
-        if (cimPid.isPresent()) return cimPid;
-        return findWildflyPidViaWmic();
+        if (cimPid.isPresent()) {
+            cachedWindowsPid = cimPid.getAsLong();
+            lastNegativeWindowsPidProbeMs = 0L;
+            return cimPid;
+        }
+        OptionalLong wmicPid = findWildflyPidViaWmic();
+        if (wmicPid.isPresent()) {
+            cachedWindowsPid = wmicPid.getAsLong();
+            lastNegativeWindowsPidProbeMs = 0L;
+            return wmicPid;
+        }
+        lastNegativeWindowsPidProbeMs = System.currentTimeMillis();
+        return OptionalLong.empty();
     }
 
     private OptionalLong findWildflyPidViaCim() {
-        try {
-            String psCommand = buildCimPidCommand(jbossModulesJarPath());
-            Process p = new ProcessBuilder("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", psCommand)
-                    .redirectErrorStream(true)
-                    .start();
-            String out = new String(p.getInputStream().readAllBytes()).trim();
-            int rc = p.waitFor();
-            if (rc != 0) {
-                log.debug("findWildflyPidViaCim retornou código {}: {}", rc, out);
-                return OptionalLong.empty();
-            }
-            OptionalLong parsed = parseFirstPidLine(out);
-            parsed.ifPresent(pid -> log.debug("findWildflyPidViaCim: PID={}", pid));
-            return parsed;
-        } catch (Exception e) {
-            log.debug("findWildflyPidViaCim falhou: {}", e.getMessage());
+        String psCommand = buildCimPidCommand(jbossModulesJarPath());
+        Optional<String> out = runCommandWithTimeout(
+                java.util.List.of("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", psCommand),
+                WINDOWS_PID_PROBE_TIMEOUT_SECONDS);
+        if (out.isEmpty()) {
             return OptionalLong.empty();
         }
+        OptionalLong parsed = parseFirstPidLine(out.get());
+        parsed.ifPresent(pid -> log.debug("findWildflyPidViaCim: PID={}", pid));
+        return parsed;
     }
 
     static String buildCimPidCommand(String jbossModulesJarAbsPath) {
@@ -342,20 +373,54 @@ public class WildflyDriver implements RuntimeDriver {
 
     // Fallback legado via wmic (Windows Server 2012/2016/2019 caso PowerShell falhe).
     private OptionalLong findWildflyPidViaWmic() {
-        try {
-            String jar = jbossModulesJarPath().replace("\\", "\\\\");
-            String filter = "name='java.exe' and commandline like '%" + jar + "%'";
-            Process p = new ProcessBuilder("wmic", "process", "where", filter, "get", "ProcessId", "/VALUE")
-                    .start();
-            String out = new String(p.getInputStream().readAllBytes()).trim();
-            p.waitFor();
-            OptionalLong parsed = parseFirstPidLine(out);
-            parsed.ifPresent(pid -> log.debug("findWildflyPidViaWmic: PID={}", pid));
-            return parsed;
-        } catch (Exception e) {
-            log.debug("findWildflyPidViaWmic falhou: {}", e.getMessage());
+        String jar = jbossModulesJarPath().replace("\\", "\\\\");
+        String filter = "name='java.exe' and commandline like '%" + jar + "%'";
+        Optional<String> out = runCommandWithTimeout(
+                java.util.List.of("wmic", "process", "where", filter, "get", "ProcessId", "/VALUE"),
+                WINDOWS_PID_PROBE_TIMEOUT_SECONDS);
+        if (out.isEmpty()) {
+            return OptionalLong.empty();
         }
-        return OptionalLong.empty();
+        OptionalLong parsed = parseFirstPidLine(out.get());
+        parsed.ifPresent(pid -> log.debug("findWildflyPidViaWmic: PID={}", pid));
+        return parsed;
+    }
+
+    static Optional<String> runCommandWithTimeout(java.util.List<String> command, int timeoutSeconds) {
+        Process p = null;
+        try {
+            p = new ProcessBuilder(command)
+                    .redirectErrorStream(true)
+                    .start();
+            Process proc = p;
+            java.util.concurrent.CompletableFuture<byte[]> stdoutFuture =
+                    java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                        try (var in = proc.getInputStream()) {
+                            return in.readAllBytes();
+                        } catch (IOException e) {
+                            return new byte[0];
+                        }
+                    });
+            boolean finished = p.waitFor(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS);
+            if (!finished) {
+                p.destroyForcibly();
+                log.warn("Comando '{}' excedeu timeout de {}s e foi encerrado", command.get(0), timeoutSeconds);
+                return Optional.empty();
+            }
+            if (p.exitValue() != 0) {
+                return Optional.empty();
+            }
+            byte[] bytes = stdoutFuture.get(2, java.util.concurrent.TimeUnit.SECONDS);
+            return Optional.of(new String(bytes, java.nio.charset.StandardCharsets.UTF_8).trim());
+        } catch (InterruptedException e) {
+            if (p != null) p.destroyForcibly();
+            Thread.currentThread().interrupt();
+            return Optional.empty();
+        } catch (Exception e) {
+            if (p != null) p.destroyForcibly();
+            log.debug("runCommandWithTimeout falhou ({}): {}", command.get(0), e.getMessage());
+            return Optional.empty();
+        }
     }
 
     String jbossModulesJarPath() {

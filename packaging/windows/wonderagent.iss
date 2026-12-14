@@ -49,7 +49,9 @@ Name: "{group}\Desinstalar WonderAgent"; Filename: "{uninstallexe}"
 Filename: "http://127.0.0.1:9898"; Description: "Abrir Painel Local do WonderAgent no navegador"; Flags: shellexec postinstall skipifsilent unchecked; Check: IsUiEnabled
 
 [UninstallRun]
-Filename: "{app}\wonderagent.exe"; Parameters: "uninstall --work-dir ""{app}"" --with-wildfly"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallWonderAgentService"
+; Remove o servico WildFly apenas se esta instalacao registrou o WildFly via WinSW; preserva dados, application.yaml e .env
+Filename: "{app}\wonderagent.exe"; Parameters: "uninstall --work-dir ""{app}"" --with-wildfly"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallWonderAgentAndWildfly"; Check: ShouldUninstallWildflyService
+Filename: "{app}\wonderagent.exe"; Parameters: "uninstall --work-dir ""{app}"""; Flags: runhidden waituntilterminated; RunOnceId: "UninstallWonderAgentOnly"; Check: not ShouldUninstallWildflyService
 
 [Code]
 var
@@ -61,51 +63,113 @@ var
 function SetEnvironmentVariableW(lpName: string; lpValue: string): Boolean;
   external 'SetEnvironmentVariableW@kernel32.dll stdcall';
 
+function BoolToStrLower(B: Boolean): string;
+begin
+  if B then Result := 'true' else Result := 'false';
+end;
+
+function StrToBoolDef(S: string; Def: Boolean): Boolean;
+begin
+  if CompareText(Trim(S), 'true') = 0 then
+    Result := True
+  else if CompareText(Trim(S), 'false') = 0 then
+    Result := False
+  else
+    Result := Def;
+end;
+
+function QuoteArg(S: string): string;
+begin
+  Result := '"' + S + '"';
+end;
+
 function IsUiEnabled: Boolean;
 begin
   Result := OptionsPage.Values[2];
 end;
 
-procedure InitializeWizard;
+function ShouldUninstallWildflyService: Boolean;
 begin
+  Result := OptionsPage.Values[1];
+end;
+
+{ Le um valor simples "chave: valor" de application.yaml existente para upgrades sobre instalacao manual CLI }
+function ReadExistingYamlValue(const FilePath, Key, Fallback: string): string;
+var
+  Lines: TArrayOfString;
+  I, ColonPos: Integer;
+  Trimmed, Prefix, RawVal: string;
+begin
+  Result := Fallback;
+  if not FileExists(FilePath) then Exit;
+  if not LoadStringsFromFile(FilePath, Lines) then Exit;
+  Prefix := Key + ':';
+  for I := 0 to GetArrayLength(Lines) - 1 do
+  begin
+    Trimmed := Trim(Lines[I]);
+    if Pos(Prefix, Trimmed) = 1 then
+    begin
+      ColonPos := Pos(':', Trimmed);
+      RawVal := Trim(Copy(Trimmed, ColonPos + 1, Length(Trimmed)));
+      if (Length(RawVal) >= 2) and (RawVal[1] = '"') and (RawVal[Length(RawVal)] = '"') then
+        RawVal := Copy(RawVal, 2, Length(RawVal) - 2);
+      if RawVal <> '' then
+      begin
+        Result := RawVal;
+        Exit;
+      end;
+    end;
+  end;
+end;
+
+procedure InitializeWizard;
+var
+  DefaultYaml: string;
+begin
+  DefaultYaml := ExpandConstant('{commonappdata}\{#AppName}\application.yaml');
+
   // Pagina 1: Servidor Central
   CentralPage := CreateInputQueryPage(wpSelectDir,
     'Servidor Central Wonder',
     'Informe os dados de identificacao desta instalacao.',
-    'O Client ID e o Token JWT sao fornecidos pela Wonder no onboarding do cliente.');
+    'O Client ID e o Token JWT sao fornecidos pela Wonder no onboarding. Em atualizacoes, deixe o Token JWT em branco para manter o valor atual do .env.');
   CentralPage.Add('Client ID (ex: cliente-abc-prod-01):', False);
   CentralPage.Add('URL do Servidor Central:', False);
   CentralPage.Add('Token JWT do Agente:', True);
   CentralPage.Add('Intervalo de Poll (ISO-8601):', False);
-  CentralPage.Values[0] := 'CONFIGURE-ME';
-  CentralPage.Values[1] := 'https://deploy.wonder.com.br';
+  CentralPage.Values[0] := GetPreviousData('ClientId',
+    ReadExistingYamlValue(DefaultYaml, 'client-id', 'CONFIGURE-ME'));
+  CentralPage.Values[1] := GetPreviousData('CentralUrl',
+    ReadExistingYamlValue(DefaultYaml, 'central-url', 'https://deploy.wonder.com.br'));
   CentralPage.Values[2] := '';
-  CentralPage.Values[3] := 'PT300S';
+  CentralPage.Values[3] := GetPreviousData('PollInterval',
+    ReadExistingYamlValue(DefaultYaml, 'poll-interval', 'PT300S'));
 
   // Pagina 2: Repositorio e WildFly
   RepoPage := CreateInputQueryPage(CentralPage.ID,
     'Repositorio de Artefatos e Aplicacao',
     'Configuracao do Reposilite e nome do artefato WAR.',
-    'Deixe os valores padrao caso utilize a infraestrutura padrao da Wonder.');
+    'Em atualizacoes, deixe a senha em branco para preservar a senha atual do .env.');
   RepoPage.Add('URL do Reposilite:', False);
   RepoPage.Add('Usuario do Reposilite:', False);
   RepoPage.Add('Senha do Reposilite:', True);
   RepoPage.Add('Nome do WAR:', False);
-  RepoPage.Values[0] := 'http://192.168.0.86:8082';
-  RepoPage.Values[1] := 'wnfe-deploy';
+  RepoPage.Values[0] := GetPreviousData('RepoUrl', 'http://192.168.0.86:8082');
+  RepoPage.Values[1] := GetPreviousData('RepoUser', 'wnfe-deploy');
   RepoPage.Values[2] := '';
-  RepoPage.Values[3] := 'wnfe.war';
+  RepoPage.Values[3] := GetPreviousData('ArtifactName',
+    ReadExistingYamlValue(DefaultYaml, 'artifact-name', 'wnfe.war'));
 
   // Pagina 3: Banco Oracle (opcional)
   DbPage := CreateInputQueryPage(RepoPage.ID,
     'Banco de Dados Oracle (Opcional)',
     'Conexao usada para ler gerenciador.id_versaodb e propagar para o WildFly.',
-    'Deixe em branco para configurar posteriormente em .env.');
+    'Deixe em branco para configurar posteriormente em .env (ou manter a senha atual em atualizacoes).');
   DbPage.Add('JDBC URL (ex: jdbc:oracle:thin:@//localhost:1521/ORCL):', False);
   DbPage.Add('Usuario Oracle:', False);
   DbPage.Add('Senha Oracle:', True);
-  DbPage.Values[0] := '';
-  DbPage.Values[1] := '';
+  DbPage.Values[0] := GetPreviousData('DbUrl', '');
+  DbPage.Values[1] := GetPreviousData('DbUser', '');
   DbPage.Values[2] := '';
 
   // Pagina 4: Opcoes de Servico e Painel
@@ -118,10 +182,26 @@ begin
   OptionsPage.Add('Registrar tambem o WildFly como servico Windows (WinSW)');
   OptionsPage.Add('Habilitar painel web local em http://127.0.0.1:9898');
   OptionsPage.Add('Habilitar auto-update automatico do agente');
-  OptionsPage.Values[0] := True;
-  OptionsPage.Values[1] := True;
-  OptionsPage.Values[2] := True;
-  OptionsPage.Values[3] := True;
+  OptionsPage.Values[0] := StrToBoolDef(GetPreviousData('InstallAgentService', 'true'), True);
+  OptionsPage.Values[1] := StrToBoolDef(GetPreviousData('WithWildflyService', 'true'), True);
+  OptionsPage.Values[2] := StrToBoolDef(GetPreviousData('UiEnabled', 'true'), True);
+  OptionsPage.Values[3] := StrToBoolDef(GetPreviousData('SelfUpdateEnabled', 'true'), True);
+end;
+
+procedure RegisterPreviousData(PreviousDataKey: Integer);
+begin
+  SetPreviousData(PreviousDataKey, 'ClientId', Trim(CentralPage.Values[0]));
+  SetPreviousData(PreviousDataKey, 'CentralUrl', Trim(CentralPage.Values[1]));
+  SetPreviousData(PreviousDataKey, 'PollInterval', Trim(CentralPage.Values[3]));
+  SetPreviousData(PreviousDataKey, 'RepoUrl', Trim(RepoPage.Values[0]));
+  SetPreviousData(PreviousDataKey, 'RepoUser', Trim(RepoPage.Values[1]));
+  SetPreviousData(PreviousDataKey, 'ArtifactName', Trim(RepoPage.Values[3]));
+  SetPreviousData(PreviousDataKey, 'DbUrl', Trim(DbPage.Values[0]));
+  SetPreviousData(PreviousDataKey, 'DbUser', Trim(DbPage.Values[1]));
+  SetPreviousData(PreviousDataKey, 'InstallAgentService', BoolToStrLower(OptionsPage.Values[0]));
+  SetPreviousData(PreviousDataKey, 'WithWildflyService', BoolToStrLower(OptionsPage.Values[1]));
+  SetPreviousData(PreviousDataKey, 'UiEnabled', BoolToStrLower(OptionsPage.Values[2]));
+  SetPreviousData(PreviousDataKey, 'SelfUpdateEnabled', BoolToStrLower(OptionsPage.Values[3]));
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -142,14 +222,51 @@ begin
   end;
 end;
 
-function BoolToStrLower(B: Boolean): string;
+function RestrictDirAcl(const DirPath: string): Boolean;
+var
+  IcaclsExe, Params: string;
+  ResultCode: Integer;
 begin
-  if B then Result := 'true' else Result := 'false';
+  IcaclsExe := ExpandConstant('{sys}\icacls.exe');
+  Params := QuoteArg(DirPath) + ' /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"';
+  Result := Exec(IcaclsExe, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
 end;
 
-function QuoteArg(S: string): string;
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  AppDir, WrapperExe, ExePath: string;
+  ResultCode, Attempt: Integer;
 begin
-  Result := '"' + S + '"';
+  Result := '';
+  AppDir := ExpandConstant('{app}');
+  ForceDirectories(AppDir);
+  ForceDirectories(AppDir + '\logs');
+  ForceDirectories(AppDir + '\downloads');
+
+  // 1. Remove heranca permissiva de C:\ProgramData antes de extrair binarios ou gravar segredos
+  if not RestrictDirAcl(AppDir) or not RestrictDirAcl(AppDir + '\logs') or not RestrictDirAcl(AppDir + '\downloads') then
+  begin
+    Result := 'Nao foi possivel restringir as permissoes NTFS (ACL) de ' + AppDir +
+      ' para SYSTEM e Administradores. Execute o instalador como Administrador.';
+    Exit;
+  end;
+
+  // 2. Em upgrades, para o servico WonderAgent antes da extracao para liberar lock de wonderagent.exe
+  WrapperExe := AppDir + '\WonderAgentService.exe';
+  ExePath := AppDir + '\wonderagent.exe';
+  if FileExists(WrapperExe) then
+    Exec(WrapperExe, 'stop', AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode)
+  else
+    Exec(ExpandConstant('{sys}\sc.exe'), 'stop WonderAgent', AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
+  if FileExists(ExePath) then
+  begin
+    for Attempt := 1 to 20 do
+    begin
+      if RenameFile(ExePath, ExePath) then Break;
+      Sleep(500);
+    end;
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -189,7 +306,7 @@ begin
     if not Exec(ExePath, InitParams, AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
     begin
       MsgBox('Aviso: wonderagent init retornou codigo ' + IntToStr(ResultCode) +
-        '. Verifique application.yaml e .env em ' + AppDir, mbInformation, MB_OK);
+        '. Verifique application.yaml e .env em ' + AppDir, mbError, MB_OK);
     end;
 
     // Limpa segredos do ambiente do instalador

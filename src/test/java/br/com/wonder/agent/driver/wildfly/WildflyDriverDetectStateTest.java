@@ -235,6 +235,19 @@ class WildflyDriverDetectStateTest {
         assertThat(WildflyDriver.parseFirstPidLine("erro qualquer")).isEmpty();
     }
 
+    @Test
+    void runCommandWithTimeout_encerraProcessoTravadoQuandoExcedeTimeout() {
+        if (!System.getProperty("os.name", "").toLowerCase().contains("linux")) {
+            return;
+        }
+        long start = System.currentTimeMillis();
+        var result = WildflyDriver.runCommandWithTimeout(java.util.List.of("sh", "-c", "sleep 10"), 1);
+        long elapsedMs = System.currentTimeMillis() - start;
+
+        assertThat(result).isEmpty();
+        assertThat(elapsedMs).isLessThan(4000L);
+    }
+
     private void setField(Object target, String fieldName, Object value) throws Exception {
         Class<?> clazz = target.getClass();
         while (clazz != null) {

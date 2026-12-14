@@ -4,15 +4,20 @@ import jakarta.enterprise.context.ApplicationScoped;
 import lombok.extern.slf4j.Slf4j;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -27,11 +32,13 @@ public class AgentConfigInitializer {
     // Well-known SIDs independentes do idioma do Windows:
     // S-1-5-18     = NT AUTHORITY\SYSTEM (ou SISTEMA)
     // S-1-5-32-544 = BUILTIN\Administrators (ou Administradores)
-    static final String SID_SYSTEM = "*S-1-5-18:F";
-    static final String SID_ADMINISTRATORS = "*S-1-5-32-544:F";
+    public static final String SID_SYSTEM = "*S-1-5-18:F";
+    public static final String SID_ADMINISTRATORS = "*S-1-5-32-544:F";
+    public static final String SID_SYSTEM_INHERIT = "*S-1-5-18:(OI)(CI)F";
+    public static final String SID_ADMINISTRATORS_INHERIT = "*S-1-5-32-544:(OI)(CI)F";
 
     @FunctionalInterface
-    interface AclCommandRunner {
+    public interface AclCommandRunner {
         int run(List<String> command) throws IOException, InterruptedException;
     }
 
@@ -40,17 +47,7 @@ public class AgentConfigInitializer {
     private final boolean useWindowsOverride;
 
     public AgentConfigInitializer() {
-        this.aclRunner = cmd -> {
-            Process proc = new ProcessBuilder(cmd)
-                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                    .redirectError(ProcessBuilder.Redirect.DISCARD)
-                    .start();
-            if (!proc.waitFor(15, TimeUnit.SECONDS)) {
-                proc.destroyForcibly();
-                return -1;
-            }
-            return proc.exitValue();
-        };
+        this.aclRunner = AgentConfigInitializer::defaultRunAclCommand;
         this.useWindowsOverride = false;
         this.windowsOverride = false;
     }
@@ -60,6 +57,18 @@ public class AgentConfigInitializer {
         this.aclRunner = aclRunner;
         this.useWindowsOverride = true;
         this.windowsOverride = simulateWindows;
+    }
+
+    public static int defaultRunAclCommand(List<String> cmd) throws IOException, InterruptedException {
+        Process proc = new ProcessBuilder(cmd)
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .start();
+        if (!proc.waitFor(15, TimeUnit.SECONDS)) {
+            proc.destroyForcibly();
+            return -1;
+        }
+        return proc.exitValue();
     }
 
     public record InitParams(
@@ -88,18 +97,27 @@ public class AgentConfigInitializer {
 
     public InitResult writeConfiguration(InitParams params) throws IOException {
         Path dir = params.targetDir().toAbsolutePath().normalize();
+        Path logsDir = dir.resolve("logs");
+        Path downloadsDir = dir.resolve("downloads");
         Files.createDirectories(dir);
-        Files.createDirectories(dir.resolve("logs"));
-        Files.createDirectories(dir.resolve("downloads"));
+        Files.createDirectories(logsDir);
+        Files.createDirectories(downloadsDir);
+
+        // Restringe a ACL do diretório raiz e subpastas ANTES de criar .env / binários,
+        // eliminando a herança permissiva de C:\ProgramData (Users CreateFiles + CREATOR OWNER)
+        // e evitando janela TOCTOU onde segredos recém-gravados pudessem ser lidos por Users.
+        restrictDirectoryPermissions(dir);
+        restrictDirectoryPermissions(logsDir);
+        restrictDirectoryPermissions(downloadsDir);
 
         Path yamlPath = dir.resolve("application.yaml");
         Path envPath = dir.resolve(".env");
 
-        Files.writeString(yamlPath, renderApplicationYaml(params, dir));
+        Files.writeString(yamlPath, renderApplicationYaml(params, dir), StandardCharsets.UTF_8);
         writeEnvFile(envPath, buildEnvVars(params));
         restrictSecretFilePermissions(envPath);
 
-        log.info("Configuração gravada em {} e {}", yamlPath, envPath);
+        log.info("Configuração gravada com permissões restritas em {} e {}", yamlPath, envPath);
         return new InitResult(yamlPath, envPath);
     }
 
@@ -161,11 +179,11 @@ public class AgentConfigInitializer {
 
     /**
      * Atualiza as chaves gerenciadas no .env preservando quaisquer variáveis extras existentes
-     * (por exemplo, WILDFLY_PROVISIONING_VERSION ou credenciais customizadas).
-     * Remove quebras de linha (\r / \n) e NUL em valores para impedir injeção de variáveis.
+     * (por exemplo, WILDFLY_PROVISIONING_VERSION ou segredos anteriores deixados em branco no upgrade).
+     * Em sistemas POSIX, grava em arquivo temporário criado já com modo 0600 e substitui atomicamente.
      */
     static void writeEnvFile(Path envFile, Map<String, String> updates) throws IOException {
-        List<String> existing = Files.exists(envFile) ? Files.readAllLines(envFile) : List.of();
+        List<String> existing = Files.exists(envFile) ? Files.readAllLines(envFile, StandardCharsets.UTF_8) : List.of();
         List<String> out = new ArrayList<>();
         for (String line : existing) {
             String key = extractKey(line);
@@ -191,45 +209,95 @@ public class AgentConfigInitializer {
                 out.add(cleanKey + "=" + cleanVal);
             }
         });
-        Files.writeString(envFile, String.join("\n", out) + "\n");
+        String content = String.join("\n", out) + "\n";
+        writeRestrictedTextFile(envFile, content);
     }
 
     /**
-     * Restringe permissões de leitura/escrita do arquivo .env:
-     *   - No Windows: remove herança de C:\ProgramData e concede acesso apenas a SYSTEM e Administradores via icacls (SIDs universais).
+     * Cria ou substitui um arquivo sensível já com permissões 0600 em sistemas POSIX
+     * (evitando janela em que o arquivo exista com umask padrão antes do chmod).
+     */
+    public static void writeRestrictedTextFile(Path target, String content) throws IOException {
+        Path parent = target.toAbsolutePath().normalize().getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
+        PosixFileAttributeView posixParent = parent != null
+                ? Files.getFileAttributeView(parent, PosixFileAttributeView.class)
+                : null;
+        if (posixParent != null) {
+            Set<PosixFilePermission> perms = PosixFilePermissions.fromString("rw-------");
+            Path tmp = Files.createTempFile(parent, ".wonder-sec-", ".tmp",
+                    PosixFilePermissions.asFileAttribute(perms));
+            try {
+                Files.writeString(tmp, content, StandardCharsets.UTF_8, StandardOpenOption.TRUNCATE_EXISTING);
+                Files.setPosixFilePermissions(tmp, perms);
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+                return;
+            } catch (IOException e) {
+                try { Files.deleteIfExists(tmp); } catch (IOException ignored) {}
+                throw e;
+            }
+        }
+        Files.writeString(target, content, StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Restringe permissões de um diretório para SYSTEM e Administradores (com herança OI/CI no Windows,
+     * ou modo 0700 em POSIX). Lança IOException se a aplicação da ACL falhar no Windows (fail-closed).
+     */
+    public void restrictDirectoryPermissions(Path directory) throws IOException {
+        if (isWindows()) {
+            runIcaclsOrThrow(List.of(
+                    "icacls.exe",
+                    directory.toAbsolutePath().toString(),
+                    "/inheritance:r",
+                    "/grant:r",
+                    SID_SYSTEM_INHERIT,
+                    SID_ADMINISTRATORS_INHERIT
+            ), directory);
+            return;
+        }
+        PosixFileAttributeView posix = Files.getFileAttributeView(directory, PosixFileAttributeView.class);
+        if (posix != null) {
+            Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("rwx------"));
+        }
+    }
+
+    /**
+     * Restringe permissões de leitura/escrita de um arquivo sensível (.env, .ui-token):
+     *   - No Windows: remove herança e concede acesso apenas a SYSTEM e Administradores via icacls (fail-closed).
      *   - Em sistemas POSIX (Linux/macOS): aplica modo 0600 (rw-------).
      */
-    void restrictSecretFilePermissions(Path envFile) {
+    public void restrictSecretFilePermissions(Path secretFile) throws IOException {
         if (isWindows()) {
-            List<String> cmd = List.of(
+            runIcaclsOrThrow(List.of(
                     "icacls.exe",
-                    envFile.toAbsolutePath().toString(),
+                    secretFile.toAbsolutePath().toString(),
                     "/inheritance:r",
                     "/grant:r",
                     SID_SYSTEM,
                     SID_ADMINISTRATORS
-            );
-            try {
-                int rc = aclRunner.run(cmd);
-                if (rc != 0) {
-                    log.warn("icacls retornou código {} ao restringir ACL de {}", rc, envFile);
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                log.warn("Interrompido ao restringir ACL de {}", envFile);
-            } catch (Exception e) {
-                log.warn("Não foi possível restringir ACL de {} via icacls: {}", envFile, e.getMessage());
-            }
+            ), secretFile);
             return;
         }
+        PosixFileAttributeView posix = Files.getFileAttributeView(secretFile, PosixFileAttributeView.class);
+        if (posix != null) {
+            Files.setPosixFilePermissions(secretFile, PosixFilePermissions.fromString("rw-------"));
+        }
+    }
 
+    private void runIcaclsOrThrow(List<String> cmd, Path target) throws IOException {
         try {
-            PosixFileAttributeView posix = Files.getFileAttributeView(envFile, PosixFileAttributeView.class);
-            if (posix != null) {
-                Files.setPosixFilePermissions(envFile, PosixFilePermissions.fromString("rw-------"));
+            int rc = aclRunner.run(cmd);
+            if (rc != 0) {
+                throw new IOException("icacls.exe retornou código " + rc
+                        + " ao restringir permissões de segurança em " + target
+                        + " (execute como Administrador)");
             }
-        } catch (Exception e) {
-            log.debug("Não foi possível aplicar permissão POSIX 0600 em {}: {}", envFile, e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrompido ao restringir ACL de " + target, e);
         }
     }
 

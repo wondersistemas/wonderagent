@@ -48,6 +48,31 @@ class WinSwServiceManagerTest {
     }
 
     @Test
+    void installAgentService_emUpgradeQuandoWrapperJaExiste_paraDesinstalaEReinstalaIdempotente() throws Exception {
+        Path fakeWinsw = tempDir.resolve("winsw.exe");
+        Files.writeString(fakeWinsw, "new-winsw-binary");
+        Path fakeAgent = tempDir.resolve("wonderagent.exe");
+        Files.writeString(fakeAgent, "new-agent-binary");
+        Path existingWrapper = tempDir.resolve("WonderAgentService.exe");
+        Files.writeString(existingWrapper, "old-winsw-binary");
+
+        List<List<String>> executed = new ArrayList<>();
+        WinSwServiceManager manager = new WinSwServiceManager((cmd, dir) -> {
+            executed.add(cmd);
+            return 0;
+        });
+
+        manager.installAgentService(fakeAgent, tempDir, fakeWinsw, true);
+
+        assertThat(executed).hasSize(4);
+        assertThat(executed.get(0)).containsExactly(existingWrapper.toAbsolutePath().toString(), "stop");
+        assertThat(executed.get(1)).containsExactly(existingWrapper.toAbsolutePath().toString(), "uninstall");
+        assertThat(executed.get(2)).containsExactly(existingWrapper.toAbsolutePath().toString(), "install");
+        assertThat(executed.get(3)).containsExactly(existingWrapper.toAbsolutePath().toString(), "start");
+        assertThat(Files.readString(existingWrapper)).isEqualTo("new-winsw-binary");
+    }
+
+    @Test
     void installWildflyService_geraLauncherCmdEXmlComServiceIdCustomizado() throws Exception {
         Path fakeWinsw = tempDir.resolve("winsw.exe");
         Files.writeString(fakeWinsw, "fake-winsw-binary");

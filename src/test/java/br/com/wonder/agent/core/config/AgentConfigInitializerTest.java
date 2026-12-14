@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class AgentConfigInitializerTest {
 
@@ -76,7 +77,7 @@ class AgentConfigInitializerTest {
     }
 
     @Test
-    void writeConfiguration_noWindowsRestringeAclDoEnvParaSystemEAdministradoresERemoveCrLf() throws Exception {
+    void writeConfiguration_noWindowsRestringeAclDePastasEEnvParaSystemEAdministradoresERemoveCrLf() throws Exception {
         List<List<String>> aclCommands = new ArrayList<>();
         AgentConfigInitializer init = new AgentConfigInitializer(cmd -> {
             aclCommands.add(cmd);
@@ -90,8 +91,17 @@ class AgentConfigInitializerTest {
 
         var result = init.writeConfiguration(params);
 
-        assertThat(aclCommands).hasSize(1);
+        // Deve restringir tempDir, logs, downloads (com OI/CI) e .env
+        assertThat(aclCommands).hasSize(4);
         assertThat(aclCommands.get(0)).containsExactly(
+                "icacls.exe",
+                tempDir.toAbsolutePath().normalize().toString(),
+                "/inheritance:r",
+                "/grant:r",
+                AgentConfigInitializer.SID_SYSTEM_INHERIT,
+                AgentConfigInitializer.SID_ADMINISTRATORS_INHERIT
+        );
+        assertThat(aclCommands.get(3)).containsExactly(
                 "icacls.exe",
                 result.envPath().toAbsolutePath().toString(),
                 "/inheritance:r",
@@ -104,6 +114,19 @@ class AgentConfigInitializerTest {
         assertThat(lines).noneMatch(l -> l.startsWith("INJECTED_VAR="));
         assertThat(lines).noneMatch(l -> l.startsWith("OUTRA="));
         assertThat(lines).anyMatch(l -> l.equals("AGENT_JWT_TOKEN=token-linha1INJECTED_VAR=malicioso"));
+    }
+
+    @Test
+    void writeConfiguration_noWindowsQuandoIcaclsFalha_lancaIoExceptionFailClosed() {
+        AgentConfigInitializer init = new AgentConfigInitializer(cmd -> 5, true);
+        var params = new AgentConfigInitializer.InitParams(
+                tempDir, "cli-1", "https://central", "secret", "PT300S",
+                "http://repo", "user", "pass", "wnfe.war", "http://localhost/health",
+                null, true, "WildFly", null, null, null, true, 9898, true);
+
+        assertThatThrownBy(() -> init.writeConfiguration(params))
+                .isInstanceOf(java.io.IOException.class)
+                .hasMessageContaining("icacls.exe retornou código 5");
     }
 
     @Test
