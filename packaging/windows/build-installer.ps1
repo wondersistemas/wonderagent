@@ -13,7 +13,10 @@
 param(
     [switch]$SkipNativeBuild,
     [string]$Version = "",
-    [string]$WinSwVersion = "v2.12.0"
+    [string]$WinSwVersion = "v2.12.0",
+    # SHA-256 do WinSW-x64.exe da versao acima. O WinSW roda como SYSTEM em todos os clientes:
+    # ao trocar -WinSwVersion, informe tambem o hash correspondente (o build aborta se nao bater).
+    [string]$WinSwSha256 = "05b82d46ad331cc16bdc00de5c6332c1ef818df8ceefcd49c726553209b3a0da"
 )
 
 $ErrorActionPreference = "Stop"
@@ -101,6 +104,14 @@ if (-not (Test-Path $WinSwDest)) {
 } else {
     Write-Host "[2/3] WinSW ja presente em $WinSwDest" -ForegroundColor DarkGray
 }
+
+# Valida integridade do WinSW (baixado agora ou em cache) antes de empacotar
+$ActualWinSwSha = (Get-FileHash -Path $WinSwDest -Algorithm SHA256).Hash
+if ($ActualWinSwSha -ine $WinSwSha256) {
+    Remove-Item -Path $WinSwDest -Force -ErrorAction SilentlyContinue
+    throw "SHA-256 do WinSW invalido (esperado=$WinSwSha256, obtido=$ActualWinSwSha). Arquivo removido de dist\."
+}
+Write-Host "    WinSW SHA-256 verificado: $ActualWinSwSha" -ForegroundColor DarkGray
 
 # 4. Localiza ISCC.exe (Inno Setup 6) e compila o instalador
 $Iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source

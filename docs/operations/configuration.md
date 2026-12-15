@@ -49,6 +49,12 @@ e atualizações via `wonderagent init` / instalador preservam esse valor e quai
 Variáveis lidas pelo agente na inicialização. Localização:
 `C:\ProgramData\WonderAgent\.env`
 
+> **Barra invertida em valores:** o Quarkus lê este arquivo no formato `java.util.Properties`, em que `\` é
+> caractere de escape (`ab\cd` seria lido como `abcd`). O `wonderagent init` e o instalador já gravam
+> os segredos escapados (`\` → `\\`). Ao editar o `.env` manualmente, escreva `\\` para cada `\`
+> literal. O `.env` do WildFly (`{driver.wildfly.home}\.env`) **não** usa esse escape — é lido pelo
+> `cmd.exe`/bash e recebe o valor já resolvido.
+
 ```env
 # Token JWT de autenticação no servidor central (obrigatório)
 AGENT_JWT_TOKEN=eyJhbGciOiJIUzI1NiJ9...

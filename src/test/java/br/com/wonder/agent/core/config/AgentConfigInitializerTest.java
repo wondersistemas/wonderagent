@@ -1,5 +1,7 @@
 package br.com.wonder.agent.core.config;
 
+import io.smallrye.config.DotEnvConfigSourceProvider;
+import org.eclipse.microprofile.config.spi.ConfigSource;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -8,7 +10,9 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -271,5 +275,26 @@ class AgentConfigInitializerTest {
         Files.writeString(existingYaml, "driver:\n  wildfly:\n    home: \"${UNRESOLVED_WF_VAR_XYZ}\"\n");
         assertThat(AgentConfigInitializer.resolveConfiguredWildflyHome(tempDir))
                 .isEqualTo(tempDir.resolve("wildfly"));
+    }
+
+    /**
+     * O Quarkus lê o .env do agente via SmallRye DotEnvConfigSourceProvider (formato java.util.Properties):
+     * segredos gravados por writeEnvFile precisam chegar intactos ao ConfigSource.
+     */
+    @Test
+    void writeEnvFile_segredosComCaracteresEspeciais_saoLidosIntactosPeloQuarkus(@TempDir Path tempDir) throws Exception {
+        Path env = tempDir.resolve(".env");
+        Map<String, String> secrets = new LinkedHashMap<>();
+        secrets.put("DB_PASSWORD", "ab\\cd\\nx\\\\y");
+        secrets.put("WONDER_REPO_PASSWORD", "p@ss!#w=rd:$x");
+        secrets.put("AGENT_JWT_TOKEN", "#comeca-com-hash");
+        AgentConfigInitializer.writeEnvFile(env, secrets);
+
+        ConfigSource source = new DotEnvConfigSourceProvider(env.toUri().toString())
+                .getConfigSources(getClass().getClassLoader()).get(0);
+
+        assertThat(source.getValue("DB_PASSWORD")).isEqualTo("ab\\cd\\nx\\\\y");
+        assertThat(source.getValue("WONDER_REPO_PASSWORD")).isEqualTo("p@ss!#w=rd:$x");
+        assertThat(source.getValue("AGENT_JWT_TOKEN")).isEqualTo("#comeca-com-hash");
     }
 }

@@ -508,10 +508,9 @@ public class WonderAgentCommand implements Runnable {
                     return ExitCode.SOFTWARE;
                 }
 
-                log.info("Instalando serviço Windows WonderAgent via WinSW: exe={} winsw={}", exe, winsw.get());
-                serviceManager.installAgentService(exe, dir, winsw.get(), startAfterInstall);
-                System.out.println("Serviço WonderAgent instalado com sucesso via WinSW.");
-
+                // O WildFly é registrado ANTES do agente: com --start, o agente executa o primeiro poll
+                // imediatamente e pode chamar `sc start <WildFly>` — o serviço precisa já existir e não pode
+                // estar no meio de um stop/uninstall/reinstall do wrapper WinSW.
                 if (withWildfly) {
                     Path wfHome = (wildflyHome != null && !wildflyHome.isBlank())
                             ? Path.of(wildflyHome)
@@ -523,6 +522,10 @@ public class WonderAgentCommand implements Runnable {
                     serviceManager.installWildflyService(wfHome, effectiveWfSvc, dir, winsw.get(), false);
                     System.out.println("Serviço " + effectiveWfSvc + " instalado/atualizado com sucesso via WinSW.");
                 }
+
+                log.info("Instalando serviço Windows WonderAgent via WinSW: exe={} winsw={}", exe, winsw.get());
+                serviceManager.installAgentService(exe, dir, winsw.get(), startAfterInstall);
+                System.out.println("Serviço WonderAgent instalado com sucesso via WinSW.");
 
                 if (!startAfterInstall) {
                     System.out.println("Para iniciar: sc start WonderAgent");

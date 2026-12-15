@@ -72,6 +72,8 @@ cli/command/  ← Entry point Picocli (WonderAgentCommand, Main)
 - `@TopCommand` + `@Dependent` + `@Unremovable` em todos os subcomandos Picocli (`@Dependent` evita client proxy do CDI que faz o Picocli gravar `@Option`/`@Parameters` no proxy em vez da instância real; `@Unremovable` evita remoção em build-time)
 - `@RestClient` no injection point `AgentOrchestrator#centralClient`
 - `@Typed(WildflyDriver.class)` em `WildflyDriver` evita ambiguidade CDI; por isso `DriverProducer` injeta `Instance<WildflyDriver>` (tipo concreto) em vez de `Instance<RuntimeDriver>`
+- `.env` do agente é lido pelo Quarkus no formato `java.util.Properties`: `AgentConfigInitializer.writeEnvFile` escapa `\` → `\\` nos valores gerenciados (o `.env` do WildFly não usa escape — é lido por cmd/bash)
+- `install --with-wildfly` registra o serviço WildFly antes do `WonderAgent` (o primeiro poll roda imediatamente após o start)
 - Propriedades opcionais que podem ser string vazia usam `Optional<String>` — SmallRye Config rejeita `String` com valor `""` (ex: `download.repository.password`)
 - `agent.poll-interval` como ISO 8601 duration (ex: `PT300S`) — `@Scheduled` não aceita concatenação de placeholder
 - Build Native Image validado no Linux: `mvn clean package -Pnative` → binário Linux funcional em ~45s

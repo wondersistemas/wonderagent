@@ -12,6 +12,7 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.InOrder;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -26,6 +27,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -114,7 +117,7 @@ class WonderAgentCommandTest {
         }
 
         @Test
-        void call_comWinswPresenteEWithWildfly_instalaAmbosServicosERetornaZero() throws Exception {
+        void call_comWinswPresenteEWithWildfly_registraWildflyAntesDeIniciarAgente() throws Exception {
             Path fakeWinsw = Path.of("/tmp/winsw.exe");
             when(serviceManager.resolveWinswBinary(any(), any())).thenReturn(Optional.of(fakeWinsw));
             command.withWildfly = true;
@@ -122,8 +125,24 @@ class WonderAgentCommandTest {
 
             assertThat(command.call()).isEqualTo(ExitCode.OK);
 
-            verify(serviceManager).installAgentService(any(), any(), eq(fakeWinsw), eq(true));
-            verify(serviceManager).installWildflyService(any(), eq("WildFly"), any(), eq(fakeWinsw), eq(false));
+            // O agente inicia o primeiro poll imediatamente: o serviço WildFly precisa já estar registrado
+            InOrder order = inOrder(serviceManager);
+            order.verify(serviceManager).installWildflyService(any(), eq("WildFly"), any(), eq(fakeWinsw), eq(false));
+            order.verify(serviceManager).installAgentService(any(), any(), eq(fakeWinsw), eq(true));
+        }
+
+        @Test
+        void call_quandoRegistroDoWildflyFalha_naoIniciaAgente() throws Exception {
+            Path fakeWinsw = Path.of("/tmp/winsw.exe");
+            when(serviceManager.resolveWinswBinary(any(), any())).thenReturn(Optional.of(fakeWinsw));
+            doThrow(new WinSwServiceManager.ServiceException("1072", null))
+                    .when(serviceManager).installWildflyService(any(), any(), any(), any(), eq(false));
+            command.withWildfly = true;
+            command.startAfterInstall = true;
+
+            assertThat(command.call()).isEqualTo(ExitCode.SOFTWARE);
+
+            verify(serviceManager, never()).installAgentService(any(), any(), any(), eq(true));
         }
     }
 

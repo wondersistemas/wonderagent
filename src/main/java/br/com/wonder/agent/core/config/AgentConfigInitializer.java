@@ -309,16 +309,13 @@ public class AgentConfigInitializer {
         if (envFile == null || !Files.isRegularFile(envFile)) {
             return Map.of();
         }
+        // Mesmo formato (java.util.Properties) usado pelo Quarkus ao ler o .env, incluindo escapes de '\'
         Map<String, String> vars = new LinkedHashMap<>();
-        try {
-            for (String line : Files.readAllLines(envFile, StandardCharsets.UTF_8)) {
-                String k = extractKey(line);
-                if (k != null) {
-                    int eq = line.indexOf('=');
-                    vars.put(k, line.substring(eq + 1).trim());
-                }
-            }
-        } catch (IOException ignored) {}
+        try (var reader = Files.newBufferedReader(envFile, StandardCharsets.UTF_8)) {
+            java.util.Properties props = new java.util.Properties();
+            props.load(reader);
+            props.forEach((k, v) -> vars.put(String.valueOf(k).trim(), String.valueOf(v).trim()));
+        } catch (IOException | IllegalArgumentException ignored) {}
         return vars;
     }
 
@@ -583,7 +580,7 @@ public class AgentConfigInitializer {
         out.add("# Segredos e ambiente gerenciados pelo WonderAgent");
         updates.forEach((k, v) -> {
             String cleanKey = sanitizeEnvKey(k);
-            String cleanVal = sanitizeSingleLine(v);
+            String cleanVal = escapeDotEnvValue(sanitizeSingleLine(v));
             if (!cleanKey.isEmpty()) {
                 out.add(cleanKey + "=" + cleanVal);
             }
@@ -716,6 +713,17 @@ public class AgentConfigInitializer {
     static String sanitizeSingleLine(String value) {
         if (value == null) return "";
         return value.replace("\r", "").replace("\n", "").replace("\0", "");
+    }
+
+    /**
+     * O Quarkus lê o .env do agente via SmallRye {@code DotEnvConfigSourceProvider}, que usa o formato
+     * {@link java.util.Properties}: {@code \} é caractere de escape (ex: {@code ab\cd} viraria {@code abcd}
+     * e {@code \n} uma quebra de linha). Escapa a barra invertida para que segredos cheguem intactos.
+     * Não usar para o .env do WildFly, que é lido pelo cmd.exe/bash sem esse tratamento.
+     */
+    static String escapeDotEnvValue(String value) {
+        if (value == null) return "";
+        return value.replace("\\", "\\\\");
     }
 
     private static String sanitizeEnvKey(String key) {

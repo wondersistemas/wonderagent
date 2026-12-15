@@ -36,3 +36,13 @@ powershell -ExecutionPolicy Bypass -File .\packaging\windows\build-installer.ps1
 ```
 
 O instalador final é gerado em `packaging\windows\output\WonderAgent-Setup-<versao>.exe`.
+
+### Integridade do WinSW
+
+O `WinSW-x64.exe` roda como **SYSTEM** nos clientes, por isso o script valida o SHA-256 do arquivo
+(baixado ou já em cache em `dist\winsw.exe`) antes de empacotar, e aborta se não bater. Ao atualizar o
+WinSW, informe a versão e o hash juntos:
+
+```powershell
+.\packaging\windows\build-installer.ps1 -WinSwVersion v2.x.y -WinSwSha256 <sha256-do-WinSW-x64.exe>
+```

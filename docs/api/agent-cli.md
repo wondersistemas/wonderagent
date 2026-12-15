@@ -133,6 +133,10 @@ Registra `wonderagent.exe` (e opcionalmente o WildFly) como serviço Windows via
 | `--wildfly-service-name` | `WildFly` | Nome do serviço Windows do WildFly |
 | `--start` | `false` | Inicia o serviço após instalar |
 
+Com `--with-wildfly`, o serviço do WildFly é registrado/atualizado **antes** do `WonderAgent`: como o agente
+executa o primeiro poll assim que inicia, o serviço do WildFly precisa já existir (e não estar sendo
+reinstalado) nesse momento. Se o registro do WildFly falhar, o agente não é instalado e o comando retorna código 1.
+
 ### `uninstall`
 Para e remove o serviço Windows WonderAgent (e opcionalmente WildFly) via WinSW (com fallback `sc.exe`).
 ```
