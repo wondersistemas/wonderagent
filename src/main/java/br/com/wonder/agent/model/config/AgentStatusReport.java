@@ -16,5 +16,6 @@ public record AgentStatusReport(
     Instant lastDeployAt,
     String lastDeployResult,    // "SUCCESS", "FAILURE", null se nunca deployou
     String agentVersion,
-    String dbVersion            // id_versaodb de gerenciador; null se banco não configurado
+    String dbVersion,           // id_versaodb de gerenciador; null se banco não configurado
+    String jdkVersion           // versão do JDK provisionado pelo agente; null se não gerenciado
 ) {}

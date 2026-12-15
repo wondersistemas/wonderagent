@@ -3,6 +3,7 @@ package br.com.wonder.agent.core.ui;
 import br.com.wonder.agent.core.config.AgentConfigInitializer;
 import br.com.wonder.agent.core.db.DatabaseVersionReader;
 import br.com.wonder.agent.core.poll.AgentOrchestrator;
+import br.com.wonder.agent.core.provision.JdkProvisioner;
 import br.com.wonder.agent.core.provision.WildflyProvisioner;
 import br.com.wonder.agent.model.deploy.HealthStatus;
 import br.com.wonder.agent.model.driver.RuntimeDriver;
@@ -78,6 +79,7 @@ public class LocalWebUiServer {
     @Inject AgentOrchestrator orchestrator;
     @Inject RuntimeDriver driver;
     @Inject WildflyProvisioner wildflyProvisioner;
+    @Inject JdkProvisioner jdkProvisioner;
     @Inject DatabaseVersionReader databaseVersionReader;
     @Inject AgentConfigInitializer configInitializer;
 
@@ -176,6 +178,10 @@ public class LocalWebUiServer {
             http.createContext("/api/actions/provision", ex -> handleAction(ex, "Provisionar WildFly",
                     () -> runUnderOrchestratorLock(() -> {
                         try {
+                            // JDK é pré-requisito: se falhar, o WildFly não é provisionado
+                            if (jdkProvisioner != null && jdkProvisioner.ensureLatestVersion(this::appendActivity)) {
+                                appendActivity("JAVA_HOME do WildFly atualizado — o novo JDK vale a partir do próximo start.");
+                            }
                             boolean changed = wildflyProvisioner.ensureLatestVersion(this::appendActivity);
                             if (!changed) appendActivity("WildFly já está na versão mais recente.");
                             return true;
@@ -381,6 +387,7 @@ public class LocalWebUiServer {
         payload.put("healthy", health != null && health.healthy());
         payload.put("healthDetails", health != null ? health.details() : "Indisponível");
         payload.put("dbVersion", dbVersion.orElse(null));
+        payload.put("jdkVersion", jdkProvisioner != null ? jdkProvisioner.installedVersion().orElse(null) : null);
         payload.put("timestamp", Instant.now().toString());
         return new StatusSnapshot(Collections.unmodifiableMap(payload), System.currentTimeMillis());
     }
@@ -399,6 +406,7 @@ public class LocalWebUiServer {
         payload.put("healthy", false);
         payload.put("healthDetails", "Coletando status em segundo plano...");
         payload.put("dbVersion", null);
+        payload.put("jdkVersion", null);
         payload.put("timestamp", Instant.now().toString());
         return payload;
     }
@@ -724,6 +732,7 @@ public class LocalWebUiServer {
                     <div class="card"><div class="label">Estado WildFly</div><div class="val" id="runtimeState">-</div><div class="sub" id="serviceMode">-</div></div>
                     <div class="card"><div class="label">Versão WAR</div><div class="val" id="installedVersion">-</div><div class="sub" id="healthDetails">-</div></div>
                     <div class="card"><div class="label">Versão Banco (Oracle)</div><div class="val" id="dbVersion">-</div><div class="sub">gerenciador.id_versaodb</div></div>
+                    <div class="card"><div class="label">JDK WildFly</div><div class="val" id="jdkVersion">-</div><div class="sub">GraalVM provisionada pelo agente</div></div>
                     <div class="card"><div class="label">Versão Agente</div><div class="val" id="agentVersion">-</div><div class="sub" id="pollInterval">-</div></div>
                   </div>
 
@@ -820,6 +829,7 @@ public class LocalWebUiServer {
                   document.getElementById('installedVersion').textContent = d.installedVersion || '(não instalado)';
                   document.getElementById('healthDetails').textContent = d.healthy ? 'Health check OK' : (d.healthDetails || 'Indisponível');
                   document.getElementById('dbVersion').textContent = d.dbVersion || '(não configurado)';
+                  document.getElementById('jdkVersion').textContent = d.jdkVersion || '(não gerenciado)';
                   document.getElementById('agentVersion').textContent = d.agentVersion;
                   document.getElementById('pollInterval').textContent = 'Poll: ' + d.pollInterval;
                   document.getElementById('cfgClient').textContent = d.clientId;

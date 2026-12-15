@@ -5,6 +5,7 @@ import br.com.wonder.agent.core.db.DatabaseVersionReader;
 import br.com.wonder.agent.core.deploy.DeployPipeline;
 import br.com.wonder.agent.core.download.ArtifactDownloader;
 import br.com.wonder.agent.core.download.ZsyncChecksumReader;
+import br.com.wonder.agent.core.provision.JdkProvisioner;
 import br.com.wonder.agent.core.provision.WildflyProvisioner;
 import br.com.wonder.agent.core.update.AgentSelfUpdater;
 import br.com.wonder.agent.model.config.AgentStatusReport;
@@ -63,6 +64,7 @@ public class AgentOrchestrator {
     @Inject RuntimeDriver driver;
     @Inject ArtifactDownloader artifactDownloader;
     @Inject WildflyProvisioner wildflyProvisioner;
+    @Inject JdkProvisioner jdkProvisioner;
     @Inject DatabaseVersionReader databaseVersionReader;
     @Inject ZsyncChecksumReader zsyncChecksumReader;
     @Inject AgentSelfUpdater selfUpdater;
@@ -291,7 +293,12 @@ public class AgentOrchestrator {
         return checkForUpdate(progress).artifact();
     }
 
-    private record UpdateOutcome(boolean succeeded, Optional<Artifact> artifact) {
+    /**
+     * @param restartRuntime o WildFly estava rodando e foi parado pelo provisionamento (JDK ou
+     *                       WildFly) — precisa ser reiniciado se nenhum deploy o fizer
+     */
+    private record UpdateOutcome(boolean succeeded, Optional<Artifact> artifact, boolean restartRuntime) {
+        UpdateOutcome(boolean succeeded, Optional<Artifact> artifact) { this(succeeded, artifact, false); }
         static UpdateOutcome failed() { return new UpdateOutcome(false, Optional.empty()); }
     }
 
@@ -305,25 +312,70 @@ public class AgentOrchestrator {
                 return new UpdateOutcome(true, Optional.empty());
             }
 
-            boolean provisioningFailed = false;
-            if (desired.wildflyVersion() != null) {
-                try {
-                    wildflyProvisioner.ensureVersion(desired.wildflyVersion(), progress);
-                } catch (WildflyProvisioner.ProvisioningException e) {
-                    log.error("Falha ao provisionar WildFly {}: {}", desired.wildflyVersion(), e.getMessage());
-                    progress.accept("ERRO no provisionamento do WildFly " + desired.wildflyVersion()
-                            + ": " + e.getMessage());
-                    provisioningFailed = true;
-                }
-            }
+            ProvisioningOutcome prov = provisionRuntime(desired, progress);
 
             WarDownloadOutcome war = checkAndDownloadWar(desired, true, progress);
-            return new UpdateOutcome(war.succeeded() && !provisioningFailed, war.artifact());
+            return new UpdateOutcome(war.succeeded() && !prov.failed(), war.artifact(), prov.restartRuntime());
         } catch (Exception e) {
             log.error("Erro ao verificar atualização", e);
             progress.accept("ERRO: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
             return UpdateOutcome.failed();
         }
+    }
+
+    private record ProvisioningOutcome(boolean failed, boolean restartRuntime) {}
+
+    /**
+     * Provisiona o JDK e, em seguida, o WildFly. O JDK é pré-requisito: se falhar, o WildFly
+     * não é provisionado neste ciclo. Quando o JAVA_HOME muda com o WildFly rodando, ele é
+     * parado aqui — o novo JDK só vale após restart, feito pelo deploy ou ao fim do ciclo.
+     */
+    private ProvisioningOutcome provisionRuntime(DesiredState desired, Consumer<String> progress) {
+        boolean manageJdk = jdkProvisioner != null && jdkProvisioner.isManaged(desired.jdkVersion());
+        boolean manageWildfly = desired.wildflyVersion() != null;
+        if (!manageJdk && !manageWildfly) return new ProvisioningOutcome(false, false);
+
+        boolean wasRunning = driver.detectState() == RuntimeState.RUNNING;
+        boolean failed = false;
+        boolean jdkChanged = false;
+        boolean wildflyChanged = false;
+
+        if (manageJdk) {
+            try {
+                jdkChanged = jdkProvisioner.ensureVersion(desired.jdkVersion(), progress);
+            } catch (WildflyProvisioner.ProvisioningException e) {
+                log.error("Falha ao provisionar JDK {}: {}", desired.jdkVersion(), e.getMessage());
+                progress.accept("ERRO no provisionamento do JDK " + desired.jdkVersion() + ": " + e.getMessage());
+                failed = true;
+            }
+        }
+
+        if (manageWildfly) {
+            if (failed) {
+                progress.accept("Provisionamento do WildFly " + desired.wildflyVersion()
+                        + " adiado: o JDK é pré-requisito e falhou.");
+            } else {
+                try {
+                    wildflyChanged = wildflyProvisioner.ensureVersion(desired.wildflyVersion(), progress);
+                } catch (WildflyProvisioner.ProvisioningException e) {
+                    log.error("Falha ao provisionar WildFly {}: {}", desired.wildflyVersion(), e.getMessage());
+                    progress.accept("ERRO no provisionamento do WildFly " + desired.wildflyVersion()
+                            + ": " + e.getMessage());
+                    failed = true;
+                }
+            }
+        }
+
+        if (jdkChanged && wasRunning && !wildflyChanged) {
+            // O reprovisionamento do WildFly já para o runtime; aqui só o JDK mudou.
+            progress.accept("JDK alterado — parando WildFly para reiniciar com o novo JAVA_HOME...");
+            if (!driver.stop()) {
+                log.warn("WildFly não parou após troca de JDK — continua no JDK anterior até o próximo restart");
+                progress.accept("AVISO: WildFly não parou; o novo JDK vale a partir do próximo restart.");
+                return new ProvisioningOutcome(failed, false);
+            }
+        }
+        return new ProvisioningOutcome(failed, wasRunning && (jdkChanged || wildflyChanged));
     }
 
     /**
@@ -443,8 +495,20 @@ public class AgentOrchestrator {
     /** @return {@code true} se o ciclo terminou sem falha */
     private boolean doPoll(Consumer<String> progress) {
         UpdateOutcome outcome = checkForUpdate(progress);
-        if (!outcome.succeeded()) return false;
-        return outcome.artifact().map(artifact -> deployArtifact(artifact, progress)).orElse(true);
+        if (outcome.succeeded() && outcome.artifact().isPresent()) {
+            // O DeployPipeline reinicia o runtime — cobre também o restart pós-provisionamento
+            return deployArtifact(outcome.artifact().get(), progress);
+        }
+        if (outcome.restartRuntime() && driver.detectState() != RuntimeState.RUNNING) {
+            progress.accept("Reiniciando WildFly após provisionamento...");
+            if (!driver.start()) {
+                log.error("WildFly não voltou a RUNNING após provisionamento");
+                progress.accept("ERRO: WildFly não atingiu RUNNING após o provisionamento — veja o agent.log.");
+                return false;
+            }
+            progress.accept("WildFly reiniciado.");
+        }
+        return outcome.succeeded();
     }
 
     private void reportStatus(String installedVersion, DeployResult lastResult) {
@@ -460,7 +524,8 @@ public class AgentOrchestrator {
                 lastResult != null ? lastResult.deployedAt() : null,
                 lastResult != null ? (lastResult.success() ? "SUCCESS" : "FAILURE") : null,
                 agentVersion,
-                dbVersion
+                dbVersion,
+                jdkProvisioner != null ? jdkProvisioner.installedVersion().orElse(null) : null
         );
 
         try {

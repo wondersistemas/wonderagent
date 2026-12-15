@@ -62,31 +62,50 @@ WildFly iniciado com sucesso.
 ```
 
 ### `provisionar`
-Baixa e instala o WildFly provisionado (equivale a `download-server` + apply). Se já estiver na build correta (SHA-1 confere), não faz nada.
-Para SNAPSHOTs, detecta nova build comparando o SHA-1 do `.zsync` remoto com `.wildfly-sha1` local.
+Baixa e instala o JDK (GraalVM) e, em seguida, o WildFly provisionado (equivale a `download-server` + `apply-server`).
+O JDK é pré-requisito: se falhar, o WildFly não é provisionado. Se ambos já estiverem na build correta (SHA-1 confere), não faz nada.
+Para SNAPSHOTs do WildFly, detecta nova build comparando o SHA-1 do `.zsync` remoto com `.wildfly-sha1` local.
 
 ```
 > wonderagent.exe provisionar
-> wonderagent.exe provisionar --version 1.0.0-SNAPSHOT
+> wonderagent.exe provisionar --version 1.0.0-SNAPSHOT --jdk-version 25.0.2
 ```
 
 | Opção | Descrição |
 |---|---|
-| `--version` | Versão a instalar. Se omitido, resolve a última versão publicada no Reposilite. |
+| `--version` | Versão do WildFly a instalar. Se omitido, resolve a última versão publicada no Reposilite. |
+| `--jdk-version` | Versão do JDK. Se omitido, usa `JDK_PROVISIONING_VERSION` ou a última publicada. |
+| `--skip-jdk` | Não provisiona o JDK (instalações que ainda usam um JDK instalado manualmente). |
+
+### `provisionar-jdk`
+Baixa e instala apenas o JDK (GraalVM Community) em `{agent.home}\jdk\graalvm-community-<versão>` e grava
+`JAVA_HOME` no `{wildfly.home}\.env`. O WildFly em execução continua no JDK anterior até o próximo start
+(no ciclo automático o agente reinicia o WildFly sozinho).
+```
+> wonderagent.exe provisionar-jdk
+> wonderagent.exe provisionar-jdk --version 25.0.2
+```
+
+| Opção | Descrição |
+|---|---|
+| `--version` | Versão do JDK. Se omitido, usa `JDK_PROVISIONING_VERSION` ou a última publicada no Reposilite. |
 
 ### `download-server`
-Baixa o ZIP do WildFly para o cache local (`download.temp-dir`) sem instalar. Usa zsync delta se já houver versão em cache.
+Baixa o pacote do JDK e o ZIP do WildFly para o cache local (`download.temp-dir`) sem instalar. Usa zsync delta no WildFly se já houver versão em cache.
+O SHA-1 do JDK é gravado ao lado do pacote (`*.sha1`) para validação no `apply-server` offline.
 ```
 > wonderagent.exe download-server
-> wonderagent.exe download-server --version 1.0.0-SNAPSHOT
+> wonderagent.exe download-server --version 1.0.0-SNAPSHOT --jdk-version 25.0.2
 ```
 
 | Opção | Descrição |
 |---|---|
-| `--version` | Versão a baixar. Se omitido, resolve a última versão publicada no Reposilite. |
+| `--version` | Versão do WildFly a baixar. Se omitido, resolve a última versão publicada no Reposilite. |
+| `--jdk-version` | Versão do JDK a baixar. Se omitido, usa `JDK_PROVISIONING_VERSION` ou a última publicada. |
+| `--skip-jdk` | Não baixa o JDK. |
 
 ### `apply-server`
-Extrai e instala o ZIP do WildFly já presente no cache local. Execute `download-server` antes.
+Instala o JDK (se houver pacote em cache) e extrai o ZIP do WildFly já presentes no cache local, sem acessar a rede. Execute `download-server` antes.
 ```
 > wonderagent.exe apply-server
 > wonderagent.exe apply-server --version 1.0.0-SNAPSHOT
@@ -94,11 +113,13 @@ Extrai e instala o ZIP do WildFly já presente no cache local. Execute `download
 
 | Opção | Descrição |
 |---|---|
-| `--version` | Versão a aplicar. Se omitido, usa o ZIP mais recente no cache. |
+| `--version` | Versão do WildFly a aplicar. Se omitido, usa o ZIP mais recente no cache. |
+| `--jdk-version` | Versão do JDK a aplicar. Se omitido, usa o pacote de JDK mais recente no cache (se não houver nenhum, segue sem alterar o JDK). |
+| `--skip-jdk` | Não aplica o JDK. |
 
 Após extrair, sincroniza o `.env` do WildFly com as credenciais de banco do `.env` do
-agente e recria o usuário admin da management API (a extração zera o
-`mgmt-users.properties`).
+agente e com o `JAVA_HOME` do JDK provisionado, e recria o usuário admin da management API
+(a extração zera o `mgmt-users.properties`).
 
 ### `db-version`
 Lê `gerenciador.id_versaodb` do banco Oracle e imprime na saída padrão.

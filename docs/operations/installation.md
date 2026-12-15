@@ -10,6 +10,13 @@
 > **WildFly**: não precisa ser instalado manualmente. Se o servidor central configurar
 > `wildflyVersion` no desired-state, o agente baixa e instala o WildFly provisionado
 > automaticamente no primeiro ciclo de poll.
+>
+> **JDK**: também não precisa ser instalado. Com `jdkVersion` no desired-state (ou
+> `JDK_PROVISIONING_VERSION` no `.env`), o agente instala a GraalVM Community em
+> `C:\ProgramData\WonderAgent\jdk\` **antes** do WildFly e aponta o `JAVA_HOME` do WildFly para ela.
+> A versão precisa estar publicada no Reposilite — ver [publishing-jdk.md](publishing-jdk.md).
+> Em servidor sem acesso ao Reposilite: `download-server` numa máquina com acesso, copie a pasta
+> `downloads\` e rode `apply-server`.
 
 ## Opção recomendada — Instalador Windows (Inno Setup + WinSW)
 

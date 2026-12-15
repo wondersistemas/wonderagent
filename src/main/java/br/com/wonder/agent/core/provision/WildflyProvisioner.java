@@ -11,23 +11,16 @@ import lombok.extern.slf4j.Slf4j;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 import java.io.IOException;
-import java.io.InputStream;
-import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayList;
-import java.util.Enumeration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Consumer;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipFile;
 
 /**
  * Obtém e instala o WildFly provisionado (ZIP com classifier=dist) do Reposilite.
@@ -103,6 +96,10 @@ public class WildflyProvisioner {
 
     @Inject
     RuntimeDriver driver;
+
+    // JDK provisionado (GraalVM) — opcional: null nos testes que usam o construtor de pacote
+    @Inject
+    JdkProvisioner jdkProvisioner;
 
     WildflyProvisioner() {}
 
@@ -319,7 +316,19 @@ public class WildflyProvisioner {
     void setupWildflyEnv(Consumer<String> progress) {
         Path wildflyEnvFile = Path.of(wildflyHome, ".env");
         syncDatabaseEnvVars(wildflyEnvFile, progress);
+        syncJavaHome(progress);
         setupManagementUser(wildflyEnvFile, progress);
+    }
+
+    // Reaponta o JAVA_HOME do WildFly para o JDK provisionado pelo agente, se houver.
+    private void syncJavaHome(Consumer<String> progress) {
+        if (jdkProvisioner == null) return;
+        try {
+            jdkProvisioner.syncWildflyJavaHome(progress);
+        } catch (Exception e) {
+            log.warn("Não foi possível sincronizar JAVA_HOME no .env do WildFly: {}", e.getMessage());
+            progress.accept("  AVISO: falha ao gravar JAVA_HOME no .env do WildFly: " + e.getMessage());
+        }
     }
 
     /**
@@ -514,95 +523,7 @@ public class WildflyProvisioner {
     }
 
     void extractZip(Path zipFile, Path targetDir) throws ProvisioningException {
-        log.info("Extraindo {} → {}", zipFile.getFileName(), targetDir);
-        boolean posixSupported = FileSystems.getDefault()
-                .supportedFileAttributeViews().contains("posix");
-        // ZipFile (em vez de ZipInputStream) lê o Central Directory e popula externalAttributes
-        try (ZipFile zf = new ZipFile(zipFile.toFile())) {
-            Files.createDirectories(targetDir);
-            Enumeration<? extends ZipEntry> entries = zf.entries();
-            while (entries.hasMoreElements()) {
-                ZipEntry entry = entries.nextElement();
-                Path dest = targetDir.resolve(stripFirstComponent(entry.getName())).normalize();
-                if (!dest.startsWith(targetDir)) {
-                    throw new ProvisioningException("Entrada ZIP fora do diretório alvo: " + entry.getName(), null);
-                }
-                if (entry.isDirectory()) {
-                    Files.createDirectories(dest);
-                } else {
-                    Files.createDirectories(dest.getParent());
-                    try (InputStream in = zf.getInputStream(entry)) {
-                        Files.copy(in, dest, StandardCopyOption.REPLACE_EXISTING);
-                    }
-                    if (posixSupported) {
-                        applyUnixPermissions(dest, entry);
-                    }
-                }
-            }
-        } catch (ProvisioningException e) {
-            throw e;
-        } catch (IOException e) {
-            throw new ProvisioningException("Falha ao extrair ZIP do WildFly: " + zipFile, e);
-        }
-    }
-
-    private void applyUnixPermissions(Path dest, ZipEntry entry) {
-        int unixMode = readExternalAttributes(entry) & 0777;
-        if (unixMode == 0) return;
-        try {
-            Files.setPosixFilePermissions(dest, PosixFilePermissions.fromString(octalModeToString(unixMode)));
-        } catch (IOException e) {
-            log.warn("Não foi possível aplicar permissões em {}: {}", dest, e.getMessage());
-        }
-    }
-
-    // Lê o campo interno do ZipEntry que contém o unix mode (via ZipFile/Central Directory).
-    // ZipFile armazena o campo como o unix mode word completo (ex: 0o100755 = 0x81ED).
-    // As permissões são os bits 0..8 (0777 mask).
-    // O nome do campo mudou entre versões do JDK:
-    //   Java ≤24: "extraAttributes"  (tipo int)
-    //   Java  25+: "externalFileAttributes" (tipo int)
-    // Requer --add-opens java.base/java.util.zip=ALL-UNNAMED (configurado no pom e native-image.properties).
-    private static int readExternalAttributes(ZipEntry entry) {
-        for (String name : new String[]{"externalFileAttributes", "extraAttributes"}) {
-            try {
-                var field = ZipEntry.class.getDeclaredField(name);
-                field.setAccessible(true);
-                Object val = field.get(entry);
-                if (val == null) continue;
-                int raw = (int) val;
-                // valor inválido/não populado (ZipInputStream deixa -1)
-                if (raw == -1 || raw == 0) return 0;
-                return raw & 0xFFFF;
-            } catch (NoSuchFieldException ignored) {
-                // tenta o próximo nome
-            } catch (Exception e) {
-                return 0;
-            }
-        }
-        return 0;
-    }
-
-    // Converte modo octal (ex: 0755) para string rwx (ex: "rwxr-xr-x")
-    private static String octalModeToString(int mode) {
-        char[] p = new char[9];
-        p[0] = (mode & 0400) != 0 ? 'r' : '-';
-        p[1] = (mode & 0200) != 0 ? 'w' : '-';
-        p[2] = (mode & 0100) != 0 ? 'x' : '-';
-        p[3] = (mode & 0040) != 0 ? 'r' : '-';
-        p[4] = (mode & 0020) != 0 ? 'w' : '-';
-        p[5] = (mode & 0010) != 0 ? 'x' : '-';
-        p[6] = (mode & 0004) != 0 ? 'r' : '-';
-        p[7] = (mode & 0002) != 0 ? 'w' : '-';
-        p[8] = (mode & 0001) != 0 ? 'x' : '-';
-        return new String(p);
-    }
-
-    // Remove o primeiro segmento do path (ex: "wildfly/bin/..." → "bin/...")
-    private static String stripFirstComponent(String entryName) {
-        int slash = entryName.indexOf('/');
-        if (slash < 0 || slash == entryName.length() - 1) return entryName;
-        return entryName.substring(slash + 1);
+        ArchiveExtractor.extractZip(zipFile, targetDir);
     }
 
     String readInstalledVersion() {

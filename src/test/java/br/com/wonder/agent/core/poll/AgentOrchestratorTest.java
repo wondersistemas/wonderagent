@@ -38,6 +38,7 @@ class AgentOrchestratorTest {
     @Mock RuntimeDriver driver;
     @Mock ArtifactDownloader artifactDownloader;
     @Mock WildflyProvisioner wildflyProvisioner;
+    @Mock br.com.wonder.agent.core.provision.JdkProvisioner jdkProvisioner;
     @Mock DatabaseVersionReader databaseVersionReader;
     @Mock ZsyncChecksumReader zsyncChecksumReader;
     @Mock br.com.wonder.agent.core.update.AgentSelfUpdater selfUpdater;
@@ -407,6 +408,86 @@ class AgentOrchestratorTest {
 
         assertThat(orchestrator.downloadArtifactOnly(msg -> {})).isFalse();
         verifyNoInteractions(selfUpdater, wildflyProvisioner);
+    }
+
+    private DesiredState desiredWithJdk(String wildflyVersion) {
+        return new DesiredState(
+                "wnfe", "2.5.0",
+                "https://wonderpublic.s3.sa-east-1.amazonaws.com/pacotes/5/wnfe-war-2.5.0.war",
+                "wildfly", wildflyVersion, null, null, null, null, "25.0.2");
+    }
+
+    @Test
+    void pollNow_falhaNoJdk_naoProvisionaWildflyNemDeploya() throws Exception {
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(desiredWithJdk("1.2.0"));
+        when(jdkProvisioner.isManaged("25.0.2")).thenReturn(true);
+        when(jdkProvisioner.ensureVersion(eq("25.0.2"), any()))
+                .thenThrow(new WildflyProvisioner.ProvisioningException("404 no Reposilite", null));
+        when(driver.detectState()).thenReturn(RuntimeState.STOPPED);
+        when(driver.getInstalledVersion()).thenReturn("2.4.0");
+        when(artifactDownloader.download(any(), any(), any())).thenAnswer(inv ->
+                ((Artifact) inv.getArgument(0)).withLocalFile(Path.of("/tmp/wnfe-war-2.5.0.war")));
+
+        var outcome = orchestrator.pollNowWithOutcome(msg -> {});
+
+        assertThat(outcome).isEqualTo(AgentOrchestrator.PollOutcome.FAILURE);
+        verifyNoInteractions(wildflyProvisioner);
+        verify(deployPipeline, never()).execute(any());
+    }
+
+    @Test
+    void pollNow_jdkProvisionadoAntesDoWildfly() throws Exception {
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(desiredWithJdk("1.2.0"));
+        when(jdkProvisioner.isManaged("25.0.2")).thenReturn(true);
+        when(driver.detectState()).thenReturn(RuntimeState.STOPPED);
+        when(driver.getInstalledVersion()).thenReturn("2.5.0");
+        when(driver.healthCheck()).thenReturn(HealthStatus.ok());
+        when(zsyncChecksumReader.readSha1(any())).thenReturn(java.util.Optional.empty());
+
+        orchestrator.pollNowWithOutcome(msg -> {});
+
+        var inOrder = inOrder(jdkProvisioner, wildflyProvisioner);
+        inOrder.verify(jdkProvisioner).ensureVersion(eq("25.0.2"), any());
+        inOrder.verify(wildflyProvisioner).ensureVersion(eq("1.2.0"), any());
+    }
+
+    @Test
+    void pollNow_jdkMudouComWildflyRodandoESemDeploy_reiniciaWildfly() throws Exception {
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(desiredWithJdk(null));
+        when(jdkProvisioner.isManaged("25.0.2")).thenReturn(true);
+        when(jdkProvisioner.ensureVersion(eq("25.0.2"), any())).thenReturn(true);
+        var state = new java.util.concurrent.atomic.AtomicReference<>(RuntimeState.RUNNING);
+        when(driver.detectState()).thenAnswer(inv -> state.get());
+        when(driver.stop()).thenAnswer(inv -> { state.set(RuntimeState.STOPPED); return true; });
+        when(driver.start()).thenAnswer(inv -> { state.set(RuntimeState.RUNNING); return true; });
+        when(driver.getInstalledVersion()).thenReturn("2.5.0");
+        when(driver.healthCheck()).thenReturn(HealthStatus.ok());
+        when(zsyncChecksumReader.readSha1(any())).thenReturn(java.util.Optional.empty());
+
+        var outcome = orchestrator.pollNowWithOutcome(msg -> {});
+
+        assertThat(outcome).isEqualTo(AgentOrchestrator.PollOutcome.SUCCESS);
+        var inOrder = inOrder(jdkProvisioner, driver);
+        inOrder.verify(jdkProvisioner).ensureVersion(eq("25.0.2"), any());
+        inOrder.verify(driver).stop();
+        inOrder.verify(driver).start();
+        verify(deployPipeline, never()).execute(any());
+    }
+
+    @Test
+    void pollNow_jdkInalterado_naoReiniciaWildfly() throws Exception {
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(desiredWithJdk(null));
+        when(jdkProvisioner.isManaged("25.0.2")).thenReturn(true);
+        when(jdkProvisioner.ensureVersion(eq("25.0.2"), any())).thenReturn(false);
+        when(driver.detectState()).thenReturn(RuntimeState.RUNNING);
+        when(driver.getInstalledVersion()).thenReturn("2.5.0");
+        when(driver.healthCheck()).thenReturn(HealthStatus.ok());
+        when(zsyncChecksumReader.readSha1(any())).thenReturn(java.util.Optional.empty());
+
+        orchestrator.pollNowWithOutcome(msg -> {});
+
+        verify(driver, never()).stop();
+        verify(driver, never()).start();
     }
 
     private void setField(Object target, String fieldName, Object value) throws Exception {

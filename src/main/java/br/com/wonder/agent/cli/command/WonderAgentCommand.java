@@ -3,6 +3,7 @@ package br.com.wonder.agent.cli.command;
 import br.com.wonder.agent.core.config.AgentConfigInitializer;
 import br.com.wonder.agent.core.db.DatabaseVersionReader;
 import br.com.wonder.agent.core.poll.AgentOrchestrator;
+import br.com.wonder.agent.core.provision.JdkProvisioner;
 import br.com.wonder.agent.core.provision.WildflyProvisioner;
 import br.com.wonder.agent.core.service.WinSwServiceManager;
 import br.com.wonder.agent.core.ui.LocalWebUiServer;
@@ -60,6 +61,7 @@ import java.util.concurrent.CountDownLatch;
         WonderAgentCommand.DownloadServerCommand.class,
         WonderAgentCommand.ApplyServerCommand.class,
         WonderAgentCommand.ProvisionarCommand.class,
+        WonderAgentCommand.ProvisionarJdkCommand.class,
         WonderAgentCommand.StopWildflyCommand.class,
         WonderAgentCommand.StartWildflyCommand.class,
     }
@@ -731,17 +733,28 @@ public class WonderAgentCommand implements Runnable {
     @Unremovable
     @Dependent
     @Command(name = "download-server", mixinStandardHelpOptions = true,
-             description = "Baixa o ZIP do WildFly para o cache local (sem instalar). Usa zsync delta se já houver versão em cache.")
+             description = "Baixa o JDK (GraalVM) e o ZIP do WildFly para o cache local (sem instalar). Usa zsync delta no WildFly se já houver versão em cache.")
     static class DownloadServerCommand implements Callable<Integer> {
         @Inject WildflyProvisioner provisioner;
+        @Inject JdkProvisioner jdkProvisioner;
 
         @Option(names = "--version",
                 description = "Versão do wildfly-provisioning a baixar. Se omitido, resolve a última versão publicada no Reposilite.")
         String version;
 
+        @Option(names = "--jdk-version",
+                description = "Versão do JDK (GraalVM) a baixar. Se omitido, usa JDK_PROVISIONING_VERSION ou a última publicada.")
+        String jdkVersion;
+
+        @Option(names = "--skip-jdk", description = "Não baixa o JDK.")
+        boolean skipJdk;
+
         @Override
         public Integer call() {
             try {
+                if (!skipJdk) {
+                    jdkProvisioner.downloadOnly(jdkVersion, System.out::println);
+                }
                 if (version != null) {
                     provisioner.downloadOnly(version, System.out::println);
                 } else {
@@ -783,19 +796,30 @@ public class WonderAgentCommand implements Runnable {
     @Unremovable
     @Dependent
     @Command(name = "apply-server", mixinStandardHelpOptions = true,
-             description = "Extrai e instala o ZIP do WildFly já presente no cache local. Execute download-server antes.")
+             description = "Instala o JDK (se houver em cache) e extrai o ZIP do WildFly já presentes no cache local. Execute download-server antes.")
     static class ApplyServerCommand implements Callable<Integer> {
         @Inject WildflyProvisioner provisioner;
+        @Inject JdkProvisioner jdkProvisioner;
         @Inject AgentOrchestrator orchestrator;
 
         @Option(names = "--version",
                 description = "Versão a aplicar. Se omitido, usa o ZIP mais recente no cache.")
         String version;
 
+        @Option(names = "--jdk-version",
+                description = "Versão do JDK a aplicar. Se omitido, usa o pacote de JDK mais recente no cache (se houver).")
+        String jdkVersion;
+
+        @Option(names = "--skip-jdk", description = "Não aplica o JDK.")
+        boolean skipJdk;
+
         @Override
         public Integer call() {
             try {
                 return runExclusiveOrFail(orchestrator, () -> {
+                    if (!skipJdk) {
+                        jdkProvisioner.applyFromCache(jdkVersion, System.out::println);
+                    }
                     provisioner.applyFromCache(version, System.out::println);
                     return ExitCode.OK;
                 });
@@ -810,19 +834,35 @@ public class WonderAgentCommand implements Runnable {
     @Unremovable
     @Dependent
     @Command(name = "provisionar", mixinStandardHelpOptions = true,
-             description = "Baixa e instala o WildFly (download-server + apply-server). Se já estiver na versão correta, não faz nada.")
+             description = "Baixa e instala o JDK (GraalVM) e o WildFly (download-server + apply-server). Se já estiverem na versão correta, não faz nada.")
     static class ProvisionarCommand implements Callable<Integer> {
         @Inject WildflyProvisioner provisioner;
+        @Inject JdkProvisioner jdkProvisioner;
         @Inject AgentOrchestrator orchestrator;
 
         @Option(names = "--version",
                 description = "Versão do wildfly-provisioning. Se omitido, resolve a última versão publicada no Reposilite.")
         String version;
 
+        @Option(names = "--jdk-version",
+                description = "Versão do JDK (GraalVM). Se omitido, usa JDK_PROVISIONING_VERSION ou a última publicada.")
+        String jdkVersion;
+
+        @Option(names = "--skip-jdk", description = "Não provisiona o JDK.")
+        boolean skipJdk;
+
         @Override
         public Integer call() {
             try {
                 return runExclusiveOrFail(orchestrator, () -> {
+                    // JDK é pré-requisito do WildFly: falha aqui interrompe o comando
+                    if (!skipJdk) {
+                        if (jdkVersion != null) {
+                            jdkProvisioner.ensureVersion(jdkVersion, System.out::println);
+                        } else {
+                            jdkProvisioner.ensureLatestVersion(System.out::println);
+                        }
+                    }
                     if (version != null) {
                         provisioner.ensureVersion(version, System.out::println);
                     } else {
@@ -833,6 +873,38 @@ public class WonderAgentCommand implements Runnable {
             } catch (Exception e) {
                 System.err.println("ERRO: " + e.getMessage());
                 log.error("Falha no provision", e);
+                return ExitCode.SOFTWARE;
+            }
+        }
+    }
+
+    @Unremovable
+    @Dependent
+    @Command(name = "provisionar-jdk", mixinStandardHelpOptions = true,
+             description = "Baixa e instala apenas o JDK (GraalVM) do WildFly e aponta JAVA_HOME no .env do WildFly. O novo JDK vale a partir do próximo start do WildFly.")
+    static class ProvisionarJdkCommand implements Callable<Integer> {
+        @Inject JdkProvisioner jdkProvisioner;
+        @Inject AgentOrchestrator orchestrator;
+
+        @Option(names = "--version",
+                description = "Versão do JDK (GraalVM). Se omitido, usa JDK_PROVISIONING_VERSION ou a última publicada no Reposilite.")
+        String version;
+
+        @Override
+        public Integer call() {
+            try {
+                return runExclusiveOrFail(orchestrator, () -> {
+                    boolean changed = version != null
+                            ? jdkProvisioner.ensureVersion(version, System.out::println)
+                            : jdkProvisioner.ensureLatestVersion(System.out::println);
+                    System.out.println(changed
+                            ? "JAVA_HOME do WildFly atualizado — reinicie o WildFly para usar o novo JDK."
+                            : "JDK já estava atualizado.");
+                    return ExitCode.OK;
+                });
+            } catch (Exception e) {
+                System.err.println("ERRO: " + e.getMessage());
+                log.error("Falha no provisionar-jdk", e);
                 return ExitCode.SOFTWARE;
             }
         }

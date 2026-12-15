@@ -46,6 +46,7 @@ central via HTTPS e aplica atualizações de forma autônoma.
 | [operations/configuration.md](operations/configuration.md) | Referência completa do application.yaml |
 | [operations/troubleshooting.md](operations/troubleshooting.md) | Estados problemáticos e como resolver |
 | [operations/updating-agent.md](operations/updating-agent.md) | Como atualizar o próprio agente |
+| [operations/publishing-jdk.md](operations/publishing-jdk.md) | Publicar a GraalVM (JDK do WildFly) no Reposilite e liberar versões para as instalações |
 
 ## Desenvolvimento
 

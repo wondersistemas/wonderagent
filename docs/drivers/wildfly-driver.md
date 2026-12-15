@@ -37,6 +37,10 @@ O comportamento respeita `driver.wildfly.service-mode` e `driver.wildfly.service
 - **Modo Direto (`service-mode: false`, dev/teste)**:
   - **start**: inicia `standalone.bat` (carregando `{wildfly.home}\.env` e descartando stdout/stderr para não bloquear pipes no Windows) ou `nohup standalone.sh` no Linux → aguarda `RUNNING`.
   - **stop**: `POST http://localhost:9990/management` `{"operation":"shutdown"}` (com Digest Auth usando `WILDFLY_MGMT_USER` / `WILDFLY_MGMT_PASSWORD` de `{wildfly.home}\.env`) → aguarda `STOPPED`.
+- **JDK**: o driver não escolhe o Java — `standalone.bat`/`standalone.sh` usam o `JAVA_HOME` do ambiente,
+  e todos os caminhos de start acima carregam `{wildfly.home}\.env`. Quando o JDK é provisionado pelo agente
+  (`JdkProvisioner`), o `.env` recebe `JAVA_HOME={agent.home}\jdk\graalvm-community-<versão>`. O stop usa
+  a management API e não depende de Java.
 - **forceKill**: localiza o PID específico da instância `{wildfly.home}` (via `ProcessHandle` ou CIM/WMIC), chama `ProcessHandle.destroyForcibly()` + `taskkill /F /PID <pid>` e aguarda `STOPPED` por 15s — nunca afeta outras instâncias Java/WildFly na mesma máquina.
 
 ## Health check

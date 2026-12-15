@@ -26,11 +26,18 @@ C:\ProgramData\WonderAgent\          ← agent.home
   downloads\                         ← download.temp-dir
     wnfe-war-2.x.war                 ← cache para delta zsync
     wildfly-provisioning-x-dist.zip  ← cache para delta zsync do WildFly
+    graalvm-community-x-windows-x64.zip (+ .sha1) ← cache do JDK (download-server / apply-server)
+  jdk\                               ← jdk.provisioning.home
+    .current                         ← caminho do JDK em uso (apontado pelo JAVA_HOME do WildFly)
+    graalvm-community-25.0.2\        ← uma pasta por versão; mantidas a atual e a anterior
+      .jdk-version / .jdk-sha1
+      bin\java.exe
   wildfly\                           ← driver.wildfly.home
     .wildfly-version                 ← versão lógica do WildFly instalado
     .wildfly-sha1                    ← SHA-1 do ZIP instalado (detecção de nova build)
     .env                             ← variáveis do WildFly (geradas no provisionamento):
-                                       DB_URL, DB_USER, DB_PASSWORD, WILDFLY_MGMT_USER, WILDFLY_MGMT_PASSWORD
+                                       DB_URL, DB_USER, DB_PASSWORD, WILDFLY_MGMT_USER, WILDFLY_MGMT_PASSWORD,
+                                       JAVA_HOME (JDK provisionado)
     bin\
     standalone\
       deployments\                   ← driver.wildfly.deploy-path
@@ -88,6 +95,10 @@ WILDFLY_SERVICE_NAME=WildFly
 # Fixa uma versão específica do WildFly provisionado (opcional).
 # Se ausente, usa a versão enviada pelo servidor central.
 # WILDFLY_PROVISIONING_VERSION=1.0.0-SNAPSHOT
+
+# Fixa a versão do JDK (GraalVM) do WildFly (opcional).
+# Se ausente, usa jdkVersion enviado pelo servidor central.
+# JDK_PROVISIONING_VERSION=25.0.2
 ```
 
 ---
@@ -174,6 +185,40 @@ A detecção de nova build usa o SHA-1 do arquivo `.zsync` remoto do ZIP, compar
 `.wildfly-sha1` local — o mesmo mecanismo usado para o WAR. Assim, uma nova build do mesmo
 SNAPSHOT é detectada e instalada mesmo que a versão lógica não tenha mudado.
 Se o SHA-1 remoto estiver indisponível, o agente confia na versão lógica em `.wildfly-version`.
+
+---
+
+## jdk.provisioning.*
+
+Controla o download e instalação do JDK (GraalVM Community) que roda o WildFly.
+Ativado quando o servidor central envia `jdkVersion != null` ou quando `JDK_PROVISIONING_VERSION`
+está fixado no `.env`. O JDK é **pré-requisito** do WildFly: é provisionado antes dele e, se falhar,
+o WildFly não é provisionado no ciclo.
+
+| Propriedade | Padrão | Descrição |
+|---|---|---|
+| `jdk.provisioning.home` | `${agent.home}/jdk` | Raiz das instalações de JDK |
+| `jdk.provisioning.repo-path` | `wnfe-releases` | Repositório no Reposilite |
+| `jdk.provisioning.group-path` | `br/com/wonder/jdk` | groupId em formato de caminho |
+| `jdk.provisioning.artifact-id` | `graalvm-community` | artifactId publicado |
+| `jdk.provisioning.fixed-version` | `` (vazio) | Fixa a versão. Configurável via `JDK_PROVISIONING_VERSION` no `.env` |
+
+Publicado no Reposilite (por `scripts/publish-graalvm.sh`, ver [publishing-jdk.md](publishing-jdk.md)) como:
+```
+{repo-path}/br/com/wonder/jdk/graalvm-community/{version}/graalvm-community-{version}-windows-x64.zip
+{repo-path}/br/com/wonder/jdk/graalvm-community/{version}/graalvm-community-{version}-linux-x64.tar.gz
+```
+
+Funcionamento:
+- O download é validado pelo `.sha1` publicado pelo Maven; o mesmo SHA-1 detecta republicação da mesma versão.
+- Cada versão é extraída em `{home}\graalvm-community-<versão>` (via pasta `.staging-*` + `java -version`
+  antes de ativar). Nada é sobrescrito no lugar, então a instalação não exige parar o WildFly.
+- A ativação grava `JAVA_HOME` no `{driver.wildfly.home}\.env` — lido pelo driver, pelo
+  `wildfly-service-launcher.cmd` (WinSW) e pelos scripts init.d. Se o WildFly estava rodando, o ciclo de
+  poll o reinicia (ou o próprio deploy do WAR, se houver um).
+- São mantidas a versão atual e a anterior (rollback manual: editar `JAVA_HOME` no `.env` do WildFly);
+  as demais são removidas (best-effort — no Windows uma pasta ainda em uso fica para a próxima limpeza).
+- No Linux, a extração usa o `tar` do sistema (preserva symlinks e permissões).
 
 ---
 

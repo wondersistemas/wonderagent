@@ -96,3 +96,17 @@ wildfly:
     # Para fixar, adicione em C:\ProgramData\WonderAgent\.env:
     #   WILDFLY_PROVISIONING_VERSION=1.0.0-SNAPSHOT
     fixed-version: "${WILDFLY_PROVISIONING_VERSION:}"
+
+jdk:
+  provisioning:
+    # JDK (GraalVM Community) usado pelo WildFly — publicado no Reposilite por
+    # scripts/publish-graalvm.sh como br.com.wonder.jdk:graalvm-community:<versão>
+    # (classifier windows-x64 .zip / linux-x64 .tar.gz).
+    home: "${agent.home}/jdk"          # cada versão em {home}/graalvm-community-<versão>
+    repo-path: "wnfe-releases"
+    group-path: "br/com/wonder/jdk"
+    artifact-id: "graalvm-community"
+    # Fixa a versão do JDK. Se ausente, usa jdkVersion do desired-state
+    # (nos comandos manuais, a última publicada). Em C:\ProgramData\WonderAgent\.env:
+    #   JDK_PROVISIONING_VERSION=25.0.2
+    fixed-version: "${JDK_PROVISIONING_VERSION:}"

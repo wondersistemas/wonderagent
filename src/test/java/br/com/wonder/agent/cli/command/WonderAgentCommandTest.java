@@ -232,6 +232,7 @@ class WonderAgentCommandTest {
     @Nested
     class DownloadServerCommandTest {
         @Mock WildflyProvisioner provisioner;
+        @Mock br.com.wonder.agent.core.provision.JdkProvisioner jdkProvisioner;
         @InjectMocks WonderAgentCommand.DownloadServerCommand command;
 
         @Test
@@ -260,6 +261,7 @@ class WonderAgentCommandTest {
     @Nested
     class ApplyServerCommandTest {
         @Mock WildflyProvisioner provisioner;
+        @Mock br.com.wonder.agent.core.provision.JdkProvisioner jdkProvisioner;
         @InjectMocks WonderAgentCommand.ApplyServerCommand command;
 
         @Test
@@ -288,6 +290,7 @@ class WonderAgentCommandTest {
     @Nested
     class ProvisionarCommandTest {
         @Mock WildflyProvisioner provisioner;
+        @Mock br.com.wonder.agent.core.provision.JdkProvisioner jdkProvisioner;
         @InjectMocks WonderAgentCommand.ProvisionarCommand command;
 
         @Test
