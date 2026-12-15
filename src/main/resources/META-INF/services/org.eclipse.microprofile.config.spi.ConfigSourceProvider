@@ -1,1 +1,2 @@
 br.com.wonder.agent.core.config.ExecutableDirDotEnvConfigSourceProvider
+br.com.wonder.agent.core.config.ExternalYamlConfigSourceProvider

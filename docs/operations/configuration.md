@@ -2,7 +2,7 @@
 
 Localização padrão: `C:\ProgramData\WonderAgent\application.yaml`
 
-> **Carregamento automático:** `Main.main()` verifica se existe `./application.yaml` no diretório de trabalho atual antes do boot do Quarkus (quando `quarkus.config.locations` / `QUARKUS_CONFIG_LOCATIONS` não estão definidos) e, caso ausente no diretório atual, faz fallback automático para o `application.yaml` e `.env` ao lado do próprio `wonderagent.exe` (ajustando também o `agent.home` padrão). Assim, tanto o serviço WinSW (`<workingdirectory>C:\ProgramData\WonderAgent</workingdirectory>`) quanto invocações manuais por caminho completo a partir de outro diretório (ex.: `C:\Windows\System32> C:\ProgramData\WonderAgent\wonderagent.exe status`) carregam a configuração da instalação sem flags extras.
+> **Carregamento automático:** `Main.main()` verifica se existe `./application.yaml` no diretório de trabalho atual antes do boot do Quarkus (quando `quarkus.config.locations` / `QUARKUS_CONFIG_LOCATIONS` não estão definidos) e o registra via `ExternalYamlConfigSourceProvider` com ordinal 260, abaixo do `.env` (295) e das variáveis de ambiente (300) e, caso ausente no diretório atual, faz fallback automático para o `application.yaml` e `.env` ao lado do próprio `wonderagent.exe` (ajustando também o `agent.home` padrão). Assim, tanto o serviço WinSW (`<workingdirectory>C:\ProgramData\WonderAgent</workingdirectory>`) quanto invocações manuais por caminho completo a partir de outro diretório (ex.: `C:\Windows\System32> C:\ProgramData\WonderAgent\wonderagent.exe status`) carregam a configuração da instalação sem flags extras.
 
 ---
 
@@ -49,6 +49,13 @@ e atualizações via `wonderagent init` / instalador preservam esse valor e quai
 Variáveis lidas pelo agente na inicialização. Localização:
 `C:\ProgramData\WonderAgent\.env`
 
+> **Precedência:** propriedades de sistema (`-D`) > variáveis de ambiente > `.env` > `application.yaml`
+> da instalação > `application.yaml` embutido no executável. Qualquer chave do `application.yaml` pode ser
+> sobrescrita no `.env` pelo nome em formato de variável de ambiente: maiúsculas, com `.` e `-` trocados
+> por `_` (ex: `agent.central-url` → `AGENT_CENTRAL_URL=http://192.168.254.174:8090`). Isso vale também para
+> os valores literais que o `init`/instalador grava no YAML (`client-id`, `central-url`, `poll-interval`...).
+> Reinicie o serviço após editar o `.env`.
+
 > **Barra invertida em valores:** o Quarkus lê este arquivo no formato `java.util.Properties`, em que `\` é
 > caractere de escape (`ab\cd` seria lido como `abcd`). O `wonderagent init` e o instalador já gravam
 > os segredos escapados (`\` → `\\`). Ao editar o `.env` manualmente, escreva `\\` para cada `\`
@@ -91,7 +98,7 @@ WILDFLY_SERVICE_NAME=WildFly
 |---|---|---|---|
 | `agent.home` | Não | `${user.dir}/wonderagent-data` (`C:/ProgramData/WonderAgent` no `init`) | Raiz de logs, downloads e WildFly padrão |
 | `agent.client-id` | Sim | — | Identificador único desta instalação |
-| `agent.central-url` | Sim | `https://deploy.wonder.com.br` | URL base do servidor central Wonder (`CENTRAL_URL`) |
+| `agent.central-url` | Sim | `https://deploy.wonder.com.br` | URL base do servidor central Wonder. Gravada literalmente pelo `init`; sobrescreva com `AGENT_CENTRAL_URL` no `.env` (`CENTRAL_URL` só vale quando o YAML mantém o placeholder `${CENTRAL_URL:...}`) |
 | `agent.jwt-token` | Sim | `` | Token JWT desta instalação (`AGENT_JWT_TOKEN` no `.env`) |
 | `agent.poll-interval` | Não | `PT300S` | Intervalo entre ciclos (ISO 8601: `PT30S`, `PT5M`) |
 | `agent.version` | Não | `@agent.build.version@` | Versão empacotada no build Maven (não alterar manualmente) |

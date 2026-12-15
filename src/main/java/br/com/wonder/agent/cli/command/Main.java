@@ -1,6 +1,7 @@
 package br.com.wonder.agent.cli.command;
 
 import br.com.wonder.agent.core.config.ExecutableDirDotEnvConfigSourceProvider;
+import br.com.wonder.agent.core.config.ExternalYamlConfigSourceProvider;
 import io.quarkus.picocli.runtime.PicocliRunner;
 import io.quarkus.runtime.Quarkus;
 import io.quarkus.runtime.QuarkusApplication;
@@ -55,8 +56,14 @@ public class Main implements QuarkusApplication {
         Path cwdDotEnv = normalizedCwd.resolve(".env");
         boolean cwdHasYaml = Files.isRegularFile(cwdYaml) || Files.isRegularFile(cwdConfigYaml);
 
-        if (!explicitConfigLocations && Files.isRegularFile(cwdYaml)) {
-            System.setProperty("quarkus.config.locations", cwdYaml.toUri().toString());
+        // O YAML externo é registrado via ExternalYamlConfigSourceProvider (ordinal 260), e não via
+        // quarkus.config.locations, para que .env e variáveis de ambiente possam sobrescrevê-lo.
+        boolean externalYamlSet = explicitConfigLocations
+                || System.getProperty(ExternalYamlConfigSourceProvider.LOCATION_PROP) != null;
+
+        if (!externalYamlSet && Files.isRegularFile(cwdYaml)) {
+            System.setProperty(ExternalYamlConfigSourceProvider.LOCATION_PROP, cwdYaml.toUri().toString());
+            externalYamlSet = true;
         }
 
         Path exeDir = resolveNativeExecutableDir(executablePath);
@@ -71,8 +78,8 @@ public class Main implements QuarkusApplication {
                 || Files.isRegularFile(exeDotEnv)
                 || Files.isRegularFile(exeWrapperXml);
 
-        if (!cwdHasYaml && !explicitConfigLocations && Files.isRegularFile(exeYaml)) {
-            System.setProperty("quarkus.config.locations", exeYaml.toUri().toString());
+        if (!cwdHasYaml && !externalYamlSet && Files.isRegularFile(exeYaml)) {
+            System.setProperty(ExternalYamlConfigSourceProvider.LOCATION_PROP, exeYaml.toUri().toString());
         }
         if (!cwdHasYaml
                 && !Files.isRegularFile(cwdDotEnv)

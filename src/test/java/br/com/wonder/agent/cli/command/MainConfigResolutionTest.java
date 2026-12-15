@@ -1,6 +1,9 @@
 package br.com.wonder.agent.cli.command;
 
 import br.com.wonder.agent.core.config.ExecutableDirDotEnvConfigSourceProvider;
+import br.com.wonder.agent.core.config.ExternalYamlConfigSourceProvider;
+import io.smallrye.config.SmallRyeConfig;
+import io.smallrye.config.SmallRyeConfigBuilder;
 import org.eclipse.microprofile.config.spi.ConfigSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -19,6 +22,7 @@ class MainConfigResolutionTest {
     @TempDir Path tempDir;
 
     private String prevConfigLocations;
+    private String prevYamlLocation;
     private String prevDotEnvLocation;
     private String prevDefaultHome;
     private String prevDisableProp;
@@ -26,11 +30,13 @@ class MainConfigResolutionTest {
     @BeforeEach
     void saveProps() {
         prevConfigLocations = System.getProperty("quarkus.config.locations");
+        prevYamlLocation = System.getProperty(ExternalYamlConfigSourceProvider.LOCATION_PROP);
         prevDotEnvLocation = System.getProperty(ExecutableDirDotEnvConfigSourceProvider.DOTENV_LOCATION_PROP);
         prevDefaultHome = System.getProperty(Main.DEFAULT_HOME_PROP);
         prevDisableProp = System.getProperty(Main.DISABLE_EXTERNAL_CONFIG_PROP);
 
         System.clearProperty("quarkus.config.locations");
+        System.clearProperty(ExternalYamlConfigSourceProvider.LOCATION_PROP);
         System.clearProperty(ExecutableDirDotEnvConfigSourceProvider.DOTENV_LOCATION_PROP);
         System.clearProperty(Main.DEFAULT_HOME_PROP);
         System.clearProperty(Main.DISABLE_EXTERNAL_CONFIG_PROP);
@@ -39,6 +45,7 @@ class MainConfigResolutionTest {
     @AfterEach
     void restoreProps() {
         restoreOrClear("quarkus.config.locations", prevConfigLocations);
+        restoreOrClear(ExternalYamlConfigSourceProvider.LOCATION_PROP, prevYamlLocation);
         restoreOrClear(ExecutableDirDotEnvConfigSourceProvider.DOTENV_LOCATION_PROP, prevDotEnvLocation);
         restoreOrClear(Main.DEFAULT_HOME_PROP, prevDefaultHome);
         restoreOrClear(Main.DISABLE_EXTERNAL_CONFIG_PROP, prevDisableProp);
@@ -66,7 +73,7 @@ class MainConfigResolutionTest {
 
         Main.configureExternalConfig(system32Cwd, exe);
 
-        assertThat(System.getProperty("quarkus.config.locations"))
+        assertThat(System.getProperty(ExternalYamlConfigSourceProvider.LOCATION_PROP))
                 .isEqualTo(yaml.toAbsolutePath().normalize().toUri().toString());
         assertThat(System.getProperty(ExecutableDirDotEnvConfigSourceProvider.DOTENV_LOCATION_PROP))
                 .isEqualTo(dotEnv.toAbsolutePath().normalize().toUri().toString());
@@ -98,10 +105,36 @@ class MainConfigResolutionTest {
 
         Main.configureExternalConfig(customCwd, installDir.resolve("wonderagent.exe"));
 
-        assertThat(System.getProperty("quarkus.config.locations"))
+        assertThat(System.getProperty(ExternalYamlConfigSourceProvider.LOCATION_PROP))
                 .isEqualTo(cwdYaml.toAbsolutePath().normalize().toUri().toString());
         assertThat(System.getProperty(ExecutableDirDotEnvConfigSourceProvider.DOTENV_LOCATION_PROP)).isNull();
         assertThat(System.getProperty(Main.DEFAULT_HOME_PROP)).isNull();
+    }
+
+    @Test
+    void configureExternalConfig_dotEnvSobrescreveValorLiteralGravadoPeloInitNoYamlExterno() throws Exception {
+        Path installDir = Files.createDirectories(tempDir.resolve("WonderAgent2"));
+        Files.writeString(installDir.resolve("wonderagent.exe"), "MZ");
+        Files.writeString(installDir.resolve("application.yaml"),
+                "agent:\n  client-id: \"a3b600c6b1044614\"\n  central-url: \"https://deploy.wonder.com.br\"\n");
+        Files.writeString(installDir.resolve(".env"), "AGENT_CENTRAL_URL=http://192.168.254.174:8090\n");
+
+        Main.configureExternalConfig(installDir, installDir.resolve("wonderagent.exe"));
+
+        ClassLoader cl = Thread.currentThread().getContextClassLoader();
+        List<ConfigSource> yamlSources = new ArrayList<>();
+        new ExternalYamlConfigSourceProvider().getConfigSources(cl).forEach(yamlSources::add);
+        assertThat(yamlSources).singleElement()
+                .satisfies(s -> assertThat(s.getOrdinal()).isEqualTo(ExternalYamlConfigSourceProvider.ORDINAL));
+
+        SmallRyeConfig config = new SmallRyeConfigBuilder()
+                .withSources(yamlSources)
+                .withSources(io.smallrye.config.DotEnvConfigSourceProvider.dotEnvSources(
+                        installDir.resolve(".env").toUri().toString(), cl))
+                .build();
+
+        assertThat(config.getValue("agent.central-url", String.class)).isEqualTo("http://192.168.254.174:8090");
+        assertThat(config.getValue("agent.client-id", String.class)).isEqualTo("a3b600c6b1044614");
     }
 
     @Test
@@ -112,7 +145,7 @@ class MainConfigResolutionTest {
         Files.writeString(jdkBin.resolve("application.yaml"), "agent:\n  client-id: \"wrong\"\n");
 
         Main.configureExternalConfig(emptyCwd, jdkBin.resolve("java.exe"));
-        assertThat(System.getProperty("quarkus.config.locations")).isNull();
+        assertThat(System.getProperty(ExternalYamlConfigSourceProvider.LOCATION_PROP)).isNull();
 
         Path installDir = Files.createDirectories(tempDir.resolve("install2"));
         Files.writeString(installDir.resolve("wonderagent.exe"), "MZ");
@@ -120,6 +153,6 @@ class MainConfigResolutionTest {
         System.setProperty(Main.DISABLE_EXTERNAL_CONFIG_PROP, "true");
 
         Main.configureExternalConfig(emptyCwd, installDir.resolve("wonderagent.exe"));
-        assertThat(System.getProperty("quarkus.config.locations")).isNull();
+        assertThat(System.getProperty(ExternalYamlConfigSourceProvider.LOCATION_PROP)).isNull();
     }
 }

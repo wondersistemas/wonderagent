@@ -307,8 +307,8 @@ begin
   end;
 end;
 
-{ Encerra apenas processos wonderagent.exe cujo ExecutablePath corresponde a esta instalacao ({app}),
-  preservando outras instalacoes na mesma maquina }
+// Encerra apenas processos wonderagent.exe cujo ExecutablePath corresponde a esta instalacao (diretorio app),
+// preservando outras instalacoes na mesma maquina
 procedure ForceKillExecutableAtPath(const TargetPath: string);
 var
   PsExe, EscapedPath, PsCmd: string;
