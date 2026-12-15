@@ -85,6 +85,10 @@ public class AgentConfigInitializer {
         this.windowsOverride = simulateWindows;
     }
 
+    public static AgentConfigInitializer forTesting(AclCommandRunner aclRunner, boolean simulateWindows) {
+        return new AgentConfigInitializer(aclRunner, simulateWindows);
+    }
+
     public static int defaultRunAclCommand(List<String> cmd) throws IOException, InterruptedException {
         Process proc = new ProcessBuilder(cmd)
                 .redirectOutput(ProcessBuilder.Redirect.DISCARD)
@@ -252,6 +256,31 @@ public class AgentConfigInitializer {
         Map<String, Object> root = loadYamlMapIfExists(yamlFile);
         String val = getNestedString(root, keys);
         return (val != null && !val.isBlank()) ? Optional.of(val.trim()) : Optional.empty();
+    }
+
+    /**
+     * Resolve o diretório {@code agent.home} configurado em {@code {workDir}/application.yaml}
+     * (ou retorna {@code workDir} normalizado quando o YAML não existir ou mantiver placeholder não resolvido).
+     */
+    public static Path resolveConfiguredAgentHome(Path workDir) {
+        if (workDir == null) {
+            return Path.of("wonderagent-data").toAbsolutePath().normalize();
+        }
+        Path normalizedWorkDir = workDir.toAbsolutePath().normalize();
+        Path yaml = normalizedWorkDir.resolve("application.yaml");
+        Optional<String> raw = readYamlValue(yaml, "agent", "home");
+        if (raw.isEmpty()) {
+            return normalizedWorkDir;
+        }
+        String workDirSlash = normalizedWorkDir.toString().replace("\\", "/");
+        Map<String, String> dotEnv = new LinkedHashMap<>(readDotEnvMap(normalizedWorkDir.resolve(".env")));
+        dotEnv.putIfAbsent("user.dir", workDirSlash);
+        dotEnv.putIfAbsent("wonder.default.home", workDirSlash);
+        String expanded = expandPlaceholders(raw.get(), workDirSlash, dotEnv);
+        if (expanded.contains("${")) {
+            return normalizedWorkDir;
+        }
+        return Path.of(expanded).toAbsolutePath().normalize();
     }
 
     /**

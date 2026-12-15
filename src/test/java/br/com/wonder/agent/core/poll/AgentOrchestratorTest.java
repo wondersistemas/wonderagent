@@ -40,6 +40,7 @@ class AgentOrchestratorTest {
     @Mock WildflyProvisioner wildflyProvisioner;
     @Mock DatabaseVersionReader databaseVersionReader;
     @Mock ZsyncChecksumReader zsyncChecksumReader;
+    @Mock br.com.wonder.agent.core.update.AgentSelfUpdater selfUpdater;
     @InjectMocks AgentOrchestrator orchestrator;
 
     DesiredState desiredState;
@@ -371,6 +372,41 @@ class AgentOrchestratorTest {
             keepPollingBusy.set(false);
             busyPoller.join(2000);
         }
+    }
+
+    @Test
+    void downloadArtifactOnly_baixaApenasWarSemDispararSelfUpdateNemProvisionarWildfly() throws Exception {
+        DesiredState desiredWithAgentAndWf = new DesiredState(
+                "wnfe", "2.6.0",
+                "https://wonderpublic.s3.sa-east-1.amazonaws.com/pacotes/5/wnfe-war-2.6.0.war",
+                "wildfly",
+                "1.2.0",
+                null,
+                "9.9.9",
+                "https://deploy.wonder.com.br/wonderagent-9.9.9.exe",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(desiredWithAgentAndWf);
+        when(driver.getInstalledVersion()).thenReturn("2.5.0");
+        when(artifactDownloader.download(any(), any(), any())).thenAnswer(inv ->
+                ((Artifact) inv.getArgument(0)).withLocalFile(Path.of("/tmp/wnfe-war-2.6.0.war")));
+
+        boolean ok = orchestrator.downloadArtifactOnly(msg -> {});
+
+        assertThat(ok).isTrue();
+        verify(artifactDownloader).download(any(), any(), any());
+        verifyNoInteractions(selfUpdater, wildflyProvisioner, deployPipeline);
+    }
+
+    @Test
+    void downloadArtifactOnly_quandoDownloadFalha_retornaFalse() throws Exception {
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(desiredState);
+        when(driver.getInstalledVersion()).thenReturn("2.4.0");
+        when(artifactDownloader.download(any(), any(), any()))
+                .thenThrow(new ArtifactDownloader.DownloadException("rede indisponível", new Exception()));
+
+        assertThat(orchestrator.downloadArtifactOnly(msg -> {})).isFalse();
+        verifyNoInteractions(selfUpdater, wildflyProvisioner);
     }
 
     private void setField(Object target, String fieldName, Object value) throws Exception {

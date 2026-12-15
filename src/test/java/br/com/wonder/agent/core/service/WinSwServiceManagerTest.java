@@ -217,4 +217,92 @@ class WinSwServiceManagerTest {
         assertThat(WinSwServiceManager.xmlEscape("C:\\A & B\\<test>'\""))
                 .isEqualTo("C:\\A &amp; B\\&lt;test&gt;&apos;&quot;");
     }
+
+    @Test
+    void parseScQueryOutput_reconheceStopPendingStartPendingRunningStoppedENotInstalled() {
+        String ptBrStopPending = """
+                NOME_DO_SERVICO: WildFly
+                        TIPO               : 10  WIN32_OWN_PROCESS
+                        ESTADO             : 3  STOP_PENDING
+                                                (STOPPABLE, NOT_PAUSABLE, ACCEPTS_SHUTDOWN)
+                """;
+        String enStartPending = """
+                SERVICE_NAME: WildFly
+                        STATE              : 2  START_PENDING
+                """;
+        String running = "        ESTADO             : 4  RUNNING\r\n";
+        String stopped = "        STATE              : 1  STOPPED\r\n";
+
+        assertThat(WinSwServiceManager.parseScQueryOutput(0, ptBrStopPending))
+                .isEqualTo(WinSwServiceManager.ServiceState.STOP_PENDING);
+        assertThat(WinSwServiceManager.parseScQueryOutput(0, enStartPending))
+                .isEqualTo(WinSwServiceManager.ServiceState.START_PENDING);
+        assertThat(WinSwServiceManager.parseScQueryOutput(0, running))
+                .isEqualTo(WinSwServiceManager.ServiceState.RUNNING);
+        assertThat(WinSwServiceManager.parseScQueryOutput(0, stopped))
+                .isEqualTo(WinSwServiceManager.ServiceState.STOPPED);
+        assertThat(WinSwServiceManager.parseScQueryOutput(1060, "O servico especificado nao existe (1060)"))
+                .isEqualTo(WinSwServiceManager.ServiceState.NOT_INSTALLED);
+    }
+
+    @Test
+    void installAgentService_aguardaServicoSairDeStopPendingAntesDeCopiarWrapper() throws Exception {
+        Path fakeWinsw = tempDir.resolve("winsw.exe");
+        Files.writeString(fakeWinsw, "new-winsw");
+        Path fakeAgent = tempDir.resolve("wonderagent.exe");
+        Files.writeString(fakeAgent, "agent");
+        Path existingWrapper = tempDir.resolve("WonderAgentService.exe");
+        Files.writeString(existingWrapper, "old-winsw");
+
+        java.util.concurrent.atomic.AtomicInteger inspectCalls = new java.util.concurrent.atomic.AtomicInteger(0);
+        WinSwServiceManager manager = new WinSwServiceManager(
+                (cmd, dir) -> 0,
+                (id, dir) -> {
+                    int n = inspectCalls.incrementAndGet();
+                    if (n <= 2) return WinSwServiceManager.ServiceState.STOP_PENDING;
+                    if (n == 3) return WinSwServiceManager.ServiceState.STOPPED;
+                    return WinSwServiceManager.ServiceState.NOT_INSTALLED;
+                },
+                5L
+        );
+
+        manager.installAgentService(fakeAgent, tempDir, fakeWinsw, false);
+
+        // Deve ter consultado até sair de STOP_PENDING antes de prosseguir com uninstall/copy
+        assertThat(inspectCalls.get()).isGreaterThanOrEqualTo(4);
+        assertThat(Files.readString(existingWrapper)).isEqualTo("new-winsw");
+    }
+
+    @Test
+    void installWildflyService_quandoWildflyEmStartPending_preservaProcessoSemReinstalarParado() throws Exception {
+        Path fakeWinsw = tempDir.resolve("winsw.exe");
+        Files.writeString(fakeWinsw, "winsw");
+        Path wfHome = tempDir.resolve("wildfly");
+        Path existingWrapper = tempDir.resolve("WildFlyService.exe");
+        Files.writeString(existingWrapper, "active-wrapper");
+
+        List<List<String>> executed = new ArrayList<>();
+        WinSwServiceManager manager = new WinSwServiceManager(
+                (cmd, dir) -> {
+                    executed.add(cmd);
+                    return 0;
+                },
+                (id, dir) -> WinSwServiceManager.ServiceState.START_PENDING,
+                5L
+        );
+
+        manager.installWildflyService(wfHome, "WildFly", tempDir, fakeWinsw, false);
+
+        assertThat(executed).isEmpty();
+        assertThat(tempDir.resolve("WildFlyService.xml")).exists();
+    }
+
+    @Test
+    void renderWildflyLauncherCmd_carregaDotEnvViaSetEnvironmentVariableSemSetComAspasNoCmd() {
+        String cmd = WinSwServiceManager.renderWildflyLauncherCmd(tempDir.resolve("wildfly"));
+        assertThat(cmd).contains("[Environment]::SetEnvironmentVariable");
+        assertThat(cmd).contains("[char]34");
+        assertThat(cmd).contains("exit $LASTEXITCODE");
+        assertThat(cmd).doesNotContain("set \"%%A=%%B\"");
+    }
 }

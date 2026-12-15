@@ -189,14 +189,20 @@ public class WonderAgentCommand implements Runnable {
     @Dependent
     @Command(name = "download", mixinStandardHelpOptions = true,
              description = "Consulta o servidor central e baixa nova versão se disponível (sem fazer deploy)")
-    static class DownloadCommand implements Runnable {
+    static class DownloadCommand implements Callable<Integer> {
         @Inject AgentOrchestrator orchestrator;
         @Option(names = "--trace", description = "Ativa log no nível TRACE para diagnóstico detalhado",
                 hidden = true) boolean trace;
 
         @Override
-        public void run() {
-            orchestrator.update(System.out::println);
+        public Integer call() {
+            try {
+                return runExclusiveOrFail(orchestrator,
+                        () -> orchestrator.downloadArtifactOnly(System.out::println) ? ExitCode.OK : ExitCode.SOFTWARE);
+            } catch (Exception e) {
+                System.err.println("ERRO ao baixar atualização: " + e.getMessage());
+                return ExitCode.SOFTWARE;
+            }
         }
     }
 

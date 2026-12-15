@@ -23,6 +23,7 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -444,6 +445,110 @@ class AgentSelfUpdaterTest {
         if (tempDir.toString().chars().allMatch(c -> c < 128)) {
             assertThat(withoutBom.chars().allMatch(c -> c < 128)).isTrue();
         }
+    }
+
+    @Test
+    void runVersionProbeCommand_quandoBinarioTravaComStdoutAberto_respeitaTimeoutEEncerraProcesso() {
+        if (!System.getProperty("os.name", "").toLowerCase().contains("linux")) {
+            return;
+        }
+        long start = System.currentTimeMillis();
+        assertThatThrownBy(() -> AgentSelfUpdater.runVersionProbeCommand(
+                List.of("sh", "-c", "sleep 10"),
+                tempDir,
+                300L))
+                .isInstanceOf(java.io.IOException.class)
+                .hasMessageContaining("Timeout");
+        assertThat(System.currentTimeMillis() - start).isLessThan(3000L);
+    }
+
+    @Test
+    void applyUpdate_comTargetEmOutroDiretorioETempDirCustomizado_restringeAclDoTempDirEUsaBootMarkerDoTarget()
+            throws Exception {
+        byte[] payload = "MZ-target-dir-binary".getBytes(StandardCharsets.UTF_8);
+        server.createContext("/wonderagent-2.2.0.exe", ex -> {
+            ex.sendResponseHeaders(200, payload.length);
+            ex.getResponseBody().write(payload);
+            ex.getResponseBody().close();
+        });
+        Path tmp = tempDir.resolve("v220.bin");
+        Files.write(tmp, payload);
+        String sha = AgentSelfUpdater.sha256(tmp);
+
+        // Simula CWD / agentHome incorreto (ex: C:\Windows\System32\wonderagent-data) e tempDir fora de agentHome
+        Path wrongCwdHome = Files.createDirectories(tempDir.resolve("System32").resolve("wonderagent-data"));
+        Path realInstallDir = Files.createDirectories(tempDir.resolve("ProgramData").resolve("WonderAgent"));
+        Path customTempDir = tempDir.resolve("custom-staging");
+        Path targetExe = realInstallDir.resolve("wonderagent.exe");
+        Files.writeString(targetExe, "old-binary");
+
+        List<List<String>> launched = new ArrayList<>();
+        List<Path> hardenedDirs = new ArrayList<>();
+        AgentSelfUpdater updater = new AgentSelfUpdater(
+                launched::add,
+                (exe, dir) -> "2.2.0",
+                Clock.systemUTC(),
+                hardenedDirs::add,
+                true
+        );
+        configureFields(updater);
+        setField(updater, "agentHome", wrongCwdHome.toString());
+        setField(updater, "tempDir", customTempDir.toString());
+
+        boolean triggered = updater.applyUpdate(
+                "2.2.0",
+                "http://127.0.0.1:" + port + "/wonderagent-2.2.0.exe",
+                sha,
+                targetExe,
+                msg -> {});
+
+        assertThat(triggered).isTrue();
+        assertThat(hardenedDirs).containsExactly(customTempDir.toAbsolutePath().normalize());
+
+        String script = Files.readString(customTempDir.resolve("apply-agent-update.ps1"), StandardCharsets.UTF_8);
+        Path expectedBootMarker = realInstallDir.resolve(AgentSelfUpdater.BOOT_HEALTHY_MARKER_NAME)
+                .toAbsolutePath().normalize();
+        Path expectedLogFile = realInstallDir.resolve("logs").resolve("self-update.log")
+                .toAbsolutePath().normalize();
+        assertThat(script).contains(expectedBootMarker.toString());
+        assertThat(script).contains(expectedLogFile.toString());
+        assertThat(script).doesNotContain(wrongCwdHome.toString());
+    }
+
+    @Test
+    void applyUpdate_quandoRestricaoDeAclDoStagingFalha_abortaFailClosedAntesDoDownload() throws Exception {
+        AtomicBoolean downloadAttempted = new AtomicBoolean(false);
+        server.createContext("/never-called.exe", ex -> {
+            downloadAttempted.set(true);
+            ex.sendResponseHeaders(200, 2);
+            ex.getResponseBody().write(new byte[]{'M', 'Z'});
+            ex.getResponseBody().close();
+        });
+
+        Path targetExe = tempDir.resolve("wonderagent.exe");
+        Files.writeString(targetExe, "old");
+
+        List<List<String>> launched = new ArrayList<>();
+        AgentSelfUpdater updater = new AgentSelfUpdater(
+                launched::add,
+                null,
+                Clock.systemUTC(),
+                dir -> { throw new java.io.IOException("icacls falhou (codigo 5)"); },
+                true
+        );
+        configureFields(updater);
+
+        assertThatThrownBy(() -> updater.applyUpdate(
+                "manual",
+                "http://127.0.0.1:" + port + "/never-called.exe",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                targetExe,
+                msg -> {}))
+                .isInstanceOf(AgentSelfUpdater.SelfUpdateException.class)
+                .hasMessageContaining("restringir permissões do diretório de staging");
+
+        assertThat(downloadAttempted.get()).isFalse();
+        assertThat(launched).isEmpty();
     }
 
     private AgentSelfUpdater configuredUpdater(List<List<String>> launched, boolean windows) throws Exception {

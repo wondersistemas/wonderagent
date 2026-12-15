@@ -2,7 +2,7 @@
 
 Localização padrão: `C:\ProgramData\WonderAgent\application.yaml`
 
-> **Carregamento automático:** `Main.main()` verifica se existe `./application.yaml` no diretório de trabalho atual antes do boot do Quarkus (quando `quarkus.config.locations` / `QUARKUS_CONFIG_LOCATIONS` não estão definidos) e o carrega automaticamente. Como o descritor do serviço WinSW define `<workingdirectory>C:\ProgramData\WonderAgent</workingdirectory>`, tanto o `application.yaml` quanto o `.env` desse diretório são lidos sem flags extras.
+> **Carregamento automático:** `Main.main()` verifica se existe `./application.yaml` no diretório de trabalho atual antes do boot do Quarkus (quando `quarkus.config.locations` / `QUARKUS_CONFIG_LOCATIONS` não estão definidos) e, caso ausente no diretório atual, faz fallback automático para o `application.yaml` e `.env` ao lado do próprio `wonderagent.exe` (ajustando também o `agent.home` padrão). Assim, tanto o serviço WinSW (`<workingdirectory>C:\ProgramData\WonderAgent</workingdirectory>`) quanto invocações manuais por caminho completo a partir de outro diretório (ex.: `C:\Windows\System32> C:\ProgramData\WonderAgent\wonderagent.exe status`) carregam a configuração da instalação sem flags extras.
 
 ---
 

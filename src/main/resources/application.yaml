@@ -2,7 +2,7 @@ agent:
   client-id: "CONFIGURE-ME"         # imutável, gerado no onboarding
   version: "@agent.build.version@"
   poll-interval: "PT300S"           # ISO 8601 duration — PT30S=30s, PT5M=5min
-  home: "${user.dir}/wonderagent-data" # raiz de logs, downloads e wildfly padrão
+  home: "${wonder.default.home:${user.dir}/wonderagent-data}" # raiz de logs, downloads e wildfly padrão
   central-url: "${CENTRAL_URL:https://deploy.wonder.com.br}"
   jwt-token: "${AGENT_JWT_TOKEN:}"
   ui:

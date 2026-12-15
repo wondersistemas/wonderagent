@@ -27,7 +27,7 @@ Verifique também `C:\ProgramData\WonderAgent\logs\agent.log`.
 > wonderagent.exe detect   # confirmar HUNG
 > taskkill /F /IM java.exe /FI "WINDOWTITLE eq WildFly*"
 > wonderagent.exe detect   # deve retornar STOPPED
-> wonderagent.exe check    # inicia ciclo — sobe o WildFly e deploya se necessário
+> wonderagent.exe verif_atualizacao # inicia ciclo — sobe o WildFly e deploya se necessário
 ```
 
 ### HUNG persistente — boot do WildFly nunca termina dentro do timeout
@@ -69,7 +69,7 @@ resolvia o travamento — a causa era o pipe, não o tempo de boot.
 > wonderagent.exe detect
 # O agente fará forceKill automaticamente no próximo ciclo de poll
 # Para forçar imediatamente:
-> wonderagent.exe check
+> wonderagent.exe verif_atualizacao
 ```
 
 ### PARTIAL logo após o start — WAR antigo de instalação manual no deployments
@@ -102,7 +102,7 @@ O scanner grava `wnfe.war.failed`, `status` da deployment fica `FAILED`, e
 > del standalone\deployments\wnfe-war-*.war
 > del standalone\deployments\wnfe-war-*.war.deployed
 > del standalone\deployments\wnfe.war.failed
-> wonderagent.exe check
+> wonderagent.exe verif_atualizacao
 ```
 
 O agente detecta e loga essa situação: `deploy()` e o erro de start listam os

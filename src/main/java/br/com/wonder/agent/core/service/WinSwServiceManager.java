@@ -33,12 +33,24 @@ public class WinSwServiceManager {
     public static final String WILDFLY_WRAPPER_NAME = "WildFlyService";
 
     private static final int MAX_INSTALL_ATTEMPTS = 12;
+    private static final java.util.regex.Pattern SC_STATE_LINE_PATTERN =
+            java.util.regex.Pattern.compile(":\\s*(\\d+)\\s+([A-Z_]+)");
 
     public enum ServiceState {
         NOT_INSTALLED,
         STOPPED,
+        START_PENDING,
+        STOP_PENDING,
         RUNNING,
-        UNKNOWN
+        UNKNOWN;
+
+        public boolean isRunningOrStarting() {
+            return this == RUNNING || this == START_PENDING;
+        }
+
+        public boolean isActiveOrTransitioning() {
+            return this == RUNNING || this == START_PENDING || this == STOP_PENDING;
+        }
     }
 
     @FunctionalInterface
@@ -77,6 +89,10 @@ public class WinSwServiceManager {
         this.retryDelayMs = Math.max(0L, retryDelayMs);
     }
 
+    public static ServiceState inspectWindowsService(String serviceId) {
+        return defaultInspectService(serviceId, null);
+    }
+
     static ServiceState defaultInspectService(String serviceId, Path workingDir) {
         if (!System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win")) {
             return ServiceState.UNKNOWN;
@@ -103,22 +119,9 @@ public class WinSwServiceManager {
                 return ServiceState.UNKNOWN;
             }
             int rc = p.exitValue();
-            // Código 1060 = ERROR_SERVICE_DOES_NOT_EXIST
-            if (rc == 1060) {
-                return ServiceState.NOT_INSTALLED;
-            }
             byte[] out = stdoutFuture.get(2, TimeUnit.SECONDS);
-            String text = new String(out, StandardCharsets.UTF_8).toUpperCase(Locale.ROOT);
-            if (text.contains("1060")) {
-                return ServiceState.NOT_INSTALLED;
-            }
-            if (text.contains("RUNNING")) {
-                return ServiceState.RUNNING;
-            }
-            if (rc == 0) {
-                return ServiceState.STOPPED;
-            }
-            return ServiceState.UNKNOWN;
+            String raw = new String(out, StandardCharsets.UTF_8);
+            return parseScQueryOutput(rc, raw);
         } catch (InterruptedException e) {
             if (p != null) p.destroyForcibly();
             Thread.currentThread().interrupt();
@@ -127,6 +130,48 @@ public class WinSwServiceManager {
             if (p != null) p.destroyForcibly();
             return ServiceState.UNKNOWN;
         }
+    }
+
+    static ServiceState parseScQueryOutput(int rc, String rawOutput) {
+        // Código 1060 = ERROR_SERVICE_DOES_NOT_EXIST
+        if (rc == 1060) {
+            return ServiceState.NOT_INSTALLED;
+        }
+        String text = rawOutput != null ? rawOutput.toUpperCase(Locale.ROOT) : "";
+        if (text.contains("1060")) {
+            return ServiceState.NOT_INSTALLED;
+        }
+        for (String line : text.split("\\R")) {
+            // sc.exe imprime "STATE : 3 STOP_PENDING" (ou "ESTADO : 3 STOP_PENDING" em pt-BR)
+            if (!line.contains("STATE") && !line.contains("ESTADO") && !line.contains("_PENDING")
+                    && !line.contains("RUNNING") && !line.contains("STOPPED") && !line.contains("PAUSED")) {
+                continue;
+            }
+            java.util.regex.Matcher m = SC_STATE_LINE_PATTERN.matcher(line);
+            if (m.find()) {
+                String code = m.group(1);
+                String token = m.group(2);
+                if ("3".equals(code) || "STOP_PENDING".equals(token)) {
+                    return ServiceState.STOP_PENDING;
+                }
+                if ("2".equals(code) || "5".equals(code)
+                        || "START_PENDING".equals(token) || "CONTINUE_PENDING".equals(token)) {
+                    return ServiceState.START_PENDING;
+                }
+                if ("4".equals(code) || "6".equals(code) || "7".equals(code)
+                        || "RUNNING".equals(token) || "PAUSE_PENDING".equals(token) || "PAUSED".equals(token)) {
+                    return ServiceState.RUNNING;
+                }
+                if ("1".equals(code) || "STOPPED".equals(token)) {
+                    return ServiceState.STOPPED;
+                }
+            }
+        }
+        if (text.contains("STOP_PENDING")) return ServiceState.STOP_PENDING;
+        if (text.contains("START_PENDING") || text.contains("CONTINUE_PENDING")) return ServiceState.START_PENDING;
+        if (text.contains("RUNNING")) return ServiceState.RUNNING;
+        if (text.contains("STOPPED")) return ServiceState.STOPPED;
+        return ServiceState.UNKNOWN;
     }
 
     /**
@@ -173,15 +218,15 @@ public class WinSwServiceManager {
             Path existingWrapper = workDir.resolve(WILDFLY_WRAPPER_NAME + ".exe").toAbsolutePath().normalize();
             ServiceState currentState = inspector.inspect(effectiveName, workDir);
 
-            if (currentState == ServiceState.RUNNING && Files.isRegularFile(existingWrapper)) {
+            if (currentState.isRunningOrStarting() && Files.isRegularFile(existingWrapper)) {
                 Path xmlFile = workDir.resolve(WILDFLY_WRAPPER_NAME + ".xml");
                 Files.writeString(xmlFile, xmlContent);
-                log.info("Serviço {} já está registrado e em execução — preservando processo ativo sem interrupção (XML e launcher atualizados)",
-                        effectiveName);
+                log.info("Serviço {} já está registrado e ativo ({}) — preservando processo sem interrupção (XML e launcher atualizados)",
+                        effectiveName, currentState);
                 return;
             }
 
-            boolean shouldStart = startAfterInstall || currentState == ServiceState.RUNNING;
+            boolean shouldStart = startAfterInstall || currentState.isRunningOrStarting();
             installOrUpdateService(
                     winswSource,
                     workDir,
@@ -273,9 +318,9 @@ public class WinSwServiceManager {
 
     private void waitUntilNotRunning(String serviceId, Path workDir) {
         if (retryDelayMs <= 0) return;
-        for (int i = 0; i < 20; i++) {
+        for (int i = 0; i < 60; i++) {
             ServiceState st = inspector.inspect(serviceId, workDir);
-            if (st != ServiceState.RUNNING) {
+            if (!st.isActiveOrTransitioning()) {
                 return;
             }
             sleepQuietly(Math.min(500L, retryDelayMs));
@@ -460,17 +505,41 @@ public class WinSwServiceManager {
     /**
      * Script wrapper Windows que carrega {wildflyHome}\.env antes de iniciar standalone.bat
      * e define NOPAUSE=true para evitar bloqueio no encerramento do serviço.
+     *
+     * O parsing do .env usa [Environment]::SetEnvironmentVariable no PowerShell (sem expansão nem
+     * re-parsing pelo cmd.exe), preservando caracteres especiais como aspas duplas ("), !, &, |, ^ e %
+     * em senhas (ex: DB_PASSWORD) sem risco de truncamento ou injeção de comandos sob SYSTEM.
      */
     public static String renderWildflyLauncherCmd(Path wildflyHome) {
         String wfHome = wildflyHome.toAbsolutePath().toString();
+        String psEnvLoader = "$f = Join-Path $env:WILDFLY_HOME '.env'; "
+                + "$q = [char]34; "
+                + "Get-Content -LiteralPath $f -Encoding UTF8 | ForEach-Object { "
+                + "$l = $_.Trim(); "
+                + "if ($l -and -not $l.StartsWith('#')) { "
+                + "$i = $l.IndexOf('='); "
+                + "if ($i -gt 0) { "
+                + "$k = $l.Substring(0, $i).Trim(); "
+                + "$v = $l.Substring($i + 1).Trim(); "
+                + "if ($v.Length -ge 2 -and $v.StartsWith($q) -and $v.EndsWith($q) "
+                + "-and $k -notmatch '(?i)(PASSWORD|SECRET|TOKEN)' "
+                + "-and -not $v.Substring(1, $v.Length - 2).Contains($q)) { "
+                + "$v = $v.Substring(1, $v.Length - 2) "
+                + "}; "
+                + "if ($k) { [Environment]::SetEnvironmentVariable($k, $v, 'Process') } "
+                + "} } }; "
+                + "& (Join-Path $env:WILDFLY_HOME 'bin\\standalone.bat')";
         return "@echo off\r\n"
                 + "setlocal disabledelayedexpansion\r\n"
                 + "set \"WILDFLY_HOME=" + wfHome + "\"\r\n"
                 + "set \"NOPAUSE=true\"\r\n"
                 + "if exist \"%WILDFLY_HOME%\\.env\" (\r\n"
-                + "  for /f \"usebackq eol=# tokens=1* delims==\" %%A in (\"%WILDFLY_HOME%\\.env\") do (\r\n"
-                + "    if not \"%%A\"==\"\" set \"%%A=%%B\"\r\n"
+                + "  if \"%~1\"==\"\" (\r\n"
+                + "    powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + psEnvLoader + "; exit $LASTEXITCODE\"\r\n"
+                + "  ) else (\r\n"
+                + "    powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + psEnvLoader + "\" %*\r\n"
                 + "  )\r\n"
+                + "  exit /b %ERRORLEVEL%\r\n"
                 + ")\r\n"
                 + "call \"%WILDFLY_HOME%\\bin\\standalone.bat\" %*\r\n";
     }

@@ -57,6 +57,12 @@
     "allDeclaredMethods": true
   },
   {
+    "name": "br.com.wonder.agent.core.config.ExecutableDirDotEnvConfigSourceProvider",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "registerAsServiceProvider": true
+  },
+  {
     "name": "java.util.zip.ZipEntry",
     "fields": [
       {"name": "extraAttributes"},

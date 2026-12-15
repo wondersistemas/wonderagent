@@ -1,5 +1,6 @@
 package br.com.wonder.agent.cli.command;
 
+import br.com.wonder.agent.core.config.ExecutableDirDotEnvConfigSourceProvider;
 import io.quarkus.picocli.runtime.PicocliRunner;
 import io.quarkus.runtime.Quarkus;
 import io.quarkus.runtime.QuarkusApplication;
@@ -12,6 +13,8 @@ import java.io.PrintStream;
 import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Locale;
+import java.util.Optional;
 
 /**
  * Entry point customizado para garantir encoding correto no console do Windows.
@@ -24,17 +27,86 @@ public class Main implements QuarkusApplication {
     @Inject
     PicocliRunner picocliRunner;
 
+    public static final String DEFAULT_HOME_PROP = "wonder.default.home";
+    public static final String DISABLE_EXTERNAL_CONFIG_ENV = "WONDER_DISABLE_EXTERNAL_CONFIG";
+    public static final String DISABLE_EXTERNAL_CONFIG_PROP = "wonder.disable.external.config";
+
     /**
-     * Carrega ./application.yaml do diretório de trabalho (ex: C:\ProgramData\WonderAgent\application.yaml)
-     * automaticamente antes do boot do Quarkus. Por padrão o Quarkus só lê ./config/application.yaml.
+     * Carrega ./application.yaml (e ./.env) do diretório de trabalho ou, quando ausentes no CWD
+     * (ex: execução via caminho completo C:\ProgramData\WonderAgent\wonderagent.exe a partir de
+     * C:\Windows\System32), faz fallback automático para o diretório do próprio executável nativo.
      */
     public static void main(String... args) {
-        if (System.getProperty("quarkus.config.locations") == null
-                && System.getenv("QUARKUS_CONFIG_LOCATIONS") == null
-                && Files.isRegularFile(Path.of("application.yaml"))) {
-            System.setProperty("quarkus.config.locations", "application.yaml");
-        }
+        configureExternalConfig(Path.of(""), resolveCurrentExecutablePath().orElse(null));
         Quarkus.run(Main.class, args);
+    }
+
+    static void configureExternalConfig(Path cwd, Path executablePath) {
+        if ("true".equalsIgnoreCase(System.getenv(DISABLE_EXTERNAL_CONFIG_ENV))
+                || "true".equalsIgnoreCase(System.getProperty(DISABLE_EXTERNAL_CONFIG_PROP))) {
+            return;
+        }
+        boolean explicitConfigLocations = System.getProperty("quarkus.config.locations") != null
+                || System.getenv("QUARKUS_CONFIG_LOCATIONS") != null;
+
+        Path normalizedCwd = (cwd != null ? cwd : Path.of("")).toAbsolutePath().normalize();
+        Path cwdYaml = normalizedCwd.resolve("application.yaml");
+        Path cwdConfigYaml = normalizedCwd.resolve("config").resolve("application.yaml");
+        Path cwdDotEnv = normalizedCwd.resolve(".env");
+        boolean cwdHasYaml = Files.isRegularFile(cwdYaml) || Files.isRegularFile(cwdConfigYaml);
+
+        if (!explicitConfigLocations && Files.isRegularFile(cwdYaml)) {
+            System.setProperty("quarkus.config.locations", cwdYaml.toUri().toString());
+        }
+
+        Path exeDir = resolveNativeExecutableDir(executablePath);
+        if (exeDir == null) {
+            return;
+        }
+
+        Path exeYaml = exeDir.resolve("application.yaml");
+        Path exeDotEnv = exeDir.resolve(".env");
+        Path exeWrapperXml = exeDir.resolve("WonderAgentService.xml");
+        boolean exeDirIsInstallHome = Files.isRegularFile(exeYaml)
+                || Files.isRegularFile(exeDotEnv)
+                || Files.isRegularFile(exeWrapperXml);
+
+        if (!cwdHasYaml && !explicitConfigLocations && Files.isRegularFile(exeYaml)) {
+            System.setProperty("quarkus.config.locations", exeYaml.toUri().toString());
+        }
+        if (!cwdHasYaml
+                && !Files.isRegularFile(cwdDotEnv)
+                && Files.isRegularFile(exeDotEnv)
+                && System.getProperty(ExecutableDirDotEnvConfigSourceProvider.DOTENV_LOCATION_PROP) == null) {
+            System.setProperty(ExecutableDirDotEnvConfigSourceProvider.DOTENV_LOCATION_PROP,
+                    exeDotEnv.toUri().toString());
+        }
+        if (!cwdHasYaml
+                && !Files.isRegularFile(cwdDotEnv)
+                && exeDirIsInstallHome
+                && System.getProperty(DEFAULT_HOME_PROP) == null) {
+            System.setProperty(DEFAULT_HOME_PROP, exeDir.toString().replace("\\", "/"));
+        }
+    }
+
+    static Optional<Path> resolveCurrentExecutablePath() {
+        return ProcessHandle.current().info().command().map(Path::of);
+    }
+
+    static Path resolveNativeExecutableDir(Path executablePath) {
+        if (executablePath == null) {
+            return null;
+        }
+        Path fileName = executablePath.getFileName();
+        if (fileName == null) {
+            return null;
+        }
+        String lower = fileName.toString().toLowerCase(Locale.ROOT);
+        if ("java".equals(lower) || "java.exe".equals(lower) || "javaw.exe".equals(lower)) {
+            return null;
+        }
+        Path parent = executablePath.toAbsolutePath().normalize().getParent();
+        return (parent != null && Files.isDirectory(parent)) ? parent : null;
     }
 
     @Override

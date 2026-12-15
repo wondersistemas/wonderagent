@@ -260,9 +260,10 @@ public class AgentOrchestrator {
     }
 
     /**
-     * Consulta o servidor central e baixa o artefato se houver nova versão.
+     * Ciclo completo de verificação do poll: consulta o servidor central, verifica auto-update do agente,
+     * provisiona o WildFly se solicitado e baixa o WAR se houver nova versão.
      *
-     * @return o artefato baixado, ou vazio se já está na última versão
+     * @return o artefato baixado, ou vazio se já está na última versão (ou se auto-update foi iniciado)
      */
     public Optional<Artifact> update(Consumer<String> progress) {
         try {
@@ -282,75 +283,100 @@ public class AgentOrchestrator {
                 }
             }
 
-            String installedVersion = driver.getInstalledVersion();
-            log.trace("update: desiredVersion={} installedVersion={} warUrl={}",
-                    desired.version(), installedVersion, desired.warUrl());
-
-            if (desired.version().equals(installedVersion)) {
-                String zsyncUrl = desired.warUrl().replaceAll("\\.war$", ".zsync");
-                log.trace("Versões iguais — verificando checksum via .zsync: {}", zsyncUrl);
-
-                Optional<String> remoteChecksum = zsyncChecksumReader.readSha1(zsyncUrl);
-                Optional<String> localChecksum  = driver.getInstalledChecksum()
-                        .or(() -> artifactDownloader.readCachedSha1(desired.warUrl()));
-                log.trace("Checksum remoto: {} | Checksum local (deploy+cache): {}",
-                        remoteChecksum.orElse("ausente"), localChecksum.orElse("ausente"));
-
-                boolean checksumMatch = remoteChecksum.isPresent() && localChecksum.isPresent()
-                        && remoteChecksum.get().equals(localChecksum.get());
-                boolean remoteUnavailable = remoteChecksum.isEmpty();
-
-                if (checksumMatch) {
-                    log.debug("Versão {} e checksum SHA-1 conferem — sem atualização necessária", installedVersion);
-                    progress.accept("Já está na última versão: " + installedVersion);
-                    reportStatus(desired.version(), null);
-                    return Optional.empty();
-                }
-
-                if (remoteUnavailable) {
-                    log.debug("Checksum remoto indisponível — confiando apenas na versão {}", installedVersion);
-                    progress.accept("Já está na última versão: " + installedVersion);
-                    reportStatus(desired.version(), null);
-                    return Optional.empty();
-                }
-
-                // checksum remoto disponível mas local ausente (deploy manual ou versão anterior do agente)
-                // ou checksums divergem — força re-download
-                if (localChecksum.isEmpty()) {
-                    log.warn("Checksum local ausente para versão {} — forçando re-download para garantir integridade",
-                            installedVersion);
-                    progress.accept("Checksum local ausente para versão " + installedVersion + " — forçando re-download");
-                } else {
-                    log.warn("Versão {} instalada mas checksum diverge (remote={} local={}) — forçando re-deploy",
-                            installedVersion, remoteChecksum.get(), localChecksum.get());
-                    progress.accept("Checksum diverge para versão " + installedVersion + " — forçando re-download");
-                }
-            }
-
-            log.info("Atualização disponível: {} → {}", installedVersion, desired.version());
-            if (installedVersion == null) {
-                progress.accept("Nova versão disponível: " + desired.version() + " (nenhuma versão instalada)");
-            } else {
-                progress.accept("Nova versão disponível: " + installedVersion + " → " + desired.version());
-            }
-            progress.accept("Iniciando download...");
-
-            try {
-                Artifact artifact = artifactDownloader.download(toArtifact(desired), progress,
-                        driver.getInstalledArtifactPath());
-                progress.accept("Download concluído.");
-                return Optional.of(artifact);
-            } catch (ArtifactDownloader.DownloadException e) {
-                log.error("Falha no download do artefato: {}", e.getMessage(), e);
-                progress.accept("ERRO no download: " + e.getMessage());
-                reportStatus(installedVersion, null);
-                return Optional.empty();
-            }
-
+            return checkAndDownloadWar(desired, true, progress).artifact();
         } catch (Exception e) {
             log.error("Erro ao verificar atualização", e);
             progress.accept("ERRO: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
             return Optional.empty();
+        }
+    }
+
+    /**
+     * Consulta o servidor central e pré-baixa apenas o artefato WAR para {@code download.temp-dir}
+     * quando houver nova versão, sem disparar auto-update do agente nem provisionamento do WildFly.
+     * Usado pelo subcomando CLI {@code wonderagent download}.
+     *
+     * @return {@code true} se o artefato foi baixado ou já estava atualizado; {@code false} em caso de falha
+     */
+    public boolean downloadArtifactOnly(Consumer<String> progress) {
+        try {
+            progress.accept("Verificando versão disponível no servidor central...");
+            DesiredState desired = centralClient.fetchDesiredState(clientId);
+            return checkAndDownloadWar(desired, false, progress).succeeded();
+        } catch (Exception e) {
+            log.error("Erro ao baixar atualização do artefato", e);
+            progress.accept("ERRO: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
+            return false;
+        }
+    }
+
+    private record WarDownloadOutcome(boolean succeeded, Optional<Artifact> artifact) {}
+
+    private WarDownloadOutcome checkAndDownloadWar(DesiredState desired, boolean reportToCentral,
+                                                   Consumer<String> progress) {
+        String installedVersion = driver.getInstalledVersion();
+        log.trace("update: desiredVersion={} installedVersion={} warUrl={}",
+                desired.version(), installedVersion, desired.warUrl());
+
+        if (desired.version().equals(installedVersion)) {
+            String zsyncUrl = desired.warUrl().replaceAll("\\.war$", ".zsync");
+            log.trace("Versões iguais — verificando checksum via .zsync: {}", zsyncUrl);
+
+            Optional<String> remoteChecksum = zsyncChecksumReader.readSha1(zsyncUrl);
+            Optional<String> localChecksum  = driver.getInstalledChecksum()
+                    .or(() -> artifactDownloader.readCachedSha1(desired.warUrl()));
+            log.trace("Checksum remoto: {} | Checksum local (deploy+cache): {}",
+                    remoteChecksum.orElse("ausente"), localChecksum.orElse("ausente"));
+
+            boolean checksumMatch = remoteChecksum.isPresent() && localChecksum.isPresent()
+                    && remoteChecksum.get().equals(localChecksum.get());
+            boolean remoteUnavailable = remoteChecksum.isEmpty();
+
+            if (checksumMatch) {
+                log.debug("Versão {} e checksum SHA-1 conferem — sem atualização necessária", installedVersion);
+                progress.accept("Já está na última versão: " + installedVersion);
+                if (reportToCentral) reportStatus(desired.version(), null);
+                return new WarDownloadOutcome(true, Optional.empty());
+            }
+
+            if (remoteUnavailable) {
+                log.debug("Checksum remoto indisponível — confiando apenas na versão {}", installedVersion);
+                progress.accept("Já está na última versão: " + installedVersion);
+                if (reportToCentral) reportStatus(desired.version(), null);
+                return new WarDownloadOutcome(true, Optional.empty());
+            }
+
+            // checksum remoto disponível mas local ausente (deploy manual ou versão anterior do agente)
+            // ou checksums divergem — força re-download
+            if (localChecksum.isEmpty()) {
+                log.warn("Checksum local ausente para versão {} — forçando re-download para garantir integridade",
+                        installedVersion);
+                progress.accept("Checksum local ausente para versão " + installedVersion + " — forçando re-download");
+            } else {
+                log.warn("Versão {} instalada mas checksum diverge (remote={} local={}) — forçando re-deploy",
+                        installedVersion, remoteChecksum.get(), localChecksum.get());
+                progress.accept("Checksum diverge para versão " + installedVersion + " — forçando re-download");
+            }
+        }
+
+        log.info("Atualização disponível: {} → {}", installedVersion, desired.version());
+        if (installedVersion == null) {
+            progress.accept("Nova versão disponível: " + desired.version() + " (nenhuma versão instalada)");
+        } else {
+            progress.accept("Nova versão disponível: " + installedVersion + " → " + desired.version());
+        }
+        progress.accept("Iniciando download...");
+
+        try {
+            Artifact artifact = artifactDownloader.download(toArtifact(desired), progress,
+                    driver.getInstalledArtifactPath());
+            progress.accept("Download concluído.");
+            return new WarDownloadOutcome(true, Optional.of(artifact));
+        } catch (ArtifactDownloader.DownloadException e) {
+            log.error("Falha no download do artefato: {}", e.getMessage(), e);
+            progress.accept("ERRO no download: " + e.getMessage());
+            if (reportToCentral) reportStatus(installedVersion, null);
+            return new WarDownloadOutcome(false, Optional.empty());
         }
     }
 

@@ -1,5 +1,6 @@
 package br.com.wonder.agent.core.update;
 
+import br.com.wonder.agent.core.config.AgentConfigInitializer;
 import br.com.wonder.agent.core.service.WinSwServiceManager;
 import br.com.wonder.agent.model.config.DesiredState;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -62,6 +63,11 @@ public class AgentSelfUpdater {
         String probeVersion(Path executable, Path workingDir) throws IOException, InterruptedException;
     }
 
+    @FunctionalInterface
+    interface DirectoryAclHardener {
+        void harden(Path directory) throws IOException;
+    }
+
     @ConfigProperty(name = "agent.version", defaultValue = "1.0.0-SNAPSHOT")
     String currentVersion;
 
@@ -91,6 +97,7 @@ public class AgentSelfUpdater {
 
     private final ScriptLauncher launcher;
     private final BinaryVersionProbe versionProbe;
+    private final DirectoryAclHardener aclHardener;
     private final Clock clock;
     private final boolean windowsOverride;
     private final boolean useWindowsOverride;
@@ -109,6 +116,8 @@ public class AgentSelfUpdater {
             }
         };
         this.versionProbe = AgentSelfUpdater::defaultProbeBinaryVersion;
+        AgentConfigInitializer defaultInitializer = new AgentConfigInitializer();
+        this.aclHardener = defaultInitializer::restrictDirectoryPermissions;
         this.clock = Clock.systemUTC();
         this.useWindowsOverride = false;
         this.windowsOverride = false;
@@ -116,15 +125,24 @@ public class AgentSelfUpdater {
 
     // Visível para testes unitários
     AgentSelfUpdater(ScriptLauncher launcher, boolean simulateWindows) {
-        this(launcher, null, Clock.systemUTC(), simulateWindows);
+        this(launcher, null, Clock.systemUTC(), null, simulateWindows);
     }
 
     // Visível para testes unitários com controle de relógio e probe de versão
     AgentSelfUpdater(ScriptLauncher launcher, BinaryVersionProbe versionProbe,
                      Clock clock, boolean simulateWindows) {
+        this(launcher, versionProbe, clock, null, simulateWindows);
+    }
+
+    // Visível para testes unitários incluindo verificação de endurecimento de ACL
+    AgentSelfUpdater(ScriptLauncher launcher, BinaryVersionProbe versionProbe,
+                     Clock clock, DirectoryAclHardener aclHardener, boolean simulateWindows) {
         this.launcher = launcher;
         this.versionProbe = versionProbe;
         this.clock = clock != null ? clock : Clock.systemUTC();
+        this.aclHardener = aclHardener != null
+                ? aclHardener
+                : AgentConfigInitializer.forTesting(cmd -> 0, false)::restrictDirectoryPermissions;
         this.useWindowsOverride = true;
         this.windowsOverride = simulateWindows;
     }
@@ -222,7 +240,8 @@ public class AgentSelfUpdater {
                 ? targetVersion.trim().replaceAll("[^a-zA-Z0-9._-]", "_")
                 : "latest";
 
-        Path stagingDir = Path.of(tempDir);
+        Path stagingDir = Path.of(tempDir).toAbsolutePath().normalize();
+        prepareRestrictedStagingDir(stagingDir);
         Path stagedExe = stagingDir.resolve("wonderagent-" + safeVersion + ".exe");
 
         progress.accept("Baixando nova versão do WonderAgent (" + safeVersion + ")...");
@@ -243,8 +262,11 @@ public class AgentSelfUpdater {
             recordAttempt(targetVersion.trim(), expectedSha256.trim());
         }
 
-        Path workDir = targetExe.getParent() != null ? targetExe.getParent() : Path.of(agentHome);
-        Path logFile = Path.of(agentHome, "logs", "self-update.log");
+        Path workDir = targetExe.getParent() != null
+                ? targetExe.getParent().toAbsolutePath().normalize()
+                : Path.of(agentHome).toAbsolutePath().normalize();
+        Path targetHome = AgentConfigInitializer.resolveConfiguredAgentHome(workDir);
+        Path logFile = targetHome.resolve("logs").resolve("self-update.log");
         Path scriptFile = stagingDir.resolve("apply-agent-update.ps1");
 
         try {
@@ -334,29 +356,64 @@ public class AgentSelfUpdater {
         } catch (IOException ignored) {}
     }
 
+    private void prepareRestrictedStagingDir(Path stagingDir) throws SelfUpdateException {
+        try {
+            Files.createDirectories(stagingDir);
+            if (aclHardener != null) {
+                aclHardener.harden(stagingDir);
+            }
+        } catch (IOException e) {
+            throw new SelfUpdateException(
+                    "Falha ao preparar/restringir permissões do diretório de staging (" + stagingDir + "): " + e.getMessage(),
+                    e);
+        }
+    }
+
     private static String defaultProbeBinaryVersion(Path executable, Path workingDir)
             throws IOException, InterruptedException {
-        ProcessBuilder pb = new ProcessBuilder(executable.toAbsolutePath().toString(), "--version");
+        return runVersionProbeCommand(
+                List.of(executable.toAbsolutePath().toString(), "--version"),
+                workingDir,
+                20_000L
+        );
+    }
+
+    static String runVersionProbeCommand(List<String> command, Path workingDir, long timeoutMs)
+            throws IOException, InterruptedException {
+        ProcessBuilder pb = new ProcessBuilder(command);
         if (workingDir != null && Files.isDirectory(workingDir)) {
             pb.directory(workingDir.toFile());
         }
-        // Garante leitura limpa da versão embutida no binário, sem logs do Quarkus nem config externa
+        // Garante leitura limpa da versão embutida no binário, sem logs em console/arquivo nem config externa
         pb.environment().remove("QUARKUS_CONFIG_LOCATIONS");
         pb.environment().remove("AGENT_VERSION");
+        pb.environment().remove("AGENT_HOME");
+        pb.environment().put("WONDER_DISABLE_EXTERNAL_CONFIG", "true");
         pb.environment().put("QUARKUS_LOG_CONSOLE_ENABLE", "false");
+        pb.environment().put("QUARKUS_LOG_FILE_ENABLE", "false");
         pb.redirectError(ProcessBuilder.Redirect.DISCARD);
         Process proc = pb.start();
-        byte[] out;
-        try (InputStream in = proc.getInputStream()) {
-            out = in.readAllBytes();
-        }
-        boolean finished = proc.waitFor(20, TimeUnit.SECONDS);
+        java.util.concurrent.CompletableFuture<byte[]> stdoutFuture =
+                java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                    try (InputStream in = proc.getInputStream()) {
+                        return in.readAllBytes();
+                    } catch (IOException e) {
+                        return new byte[0];
+                    }
+                });
+        boolean finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
         if (!finished) {
             proc.destroyForcibly();
             throw new IOException("Timeout ao executar --version no novo binário");
         }
         if (proc.exitValue() != 0) {
             throw new IOException("Código de saída " + proc.exitValue() + " ao verificar --version");
+        }
+        byte[] out;
+        try {
+            out = stdoutFuture.get(2, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            out = new byte[0];
         }
         return extractVersionFromProbeOutput(new String(out, StandardCharsets.UTF_8));
     }
@@ -728,11 +785,13 @@ public class AgentSelfUpdater {
         String wrapperExe = psEscape(workDir.resolve(WinSwServiceManager.AGENT_WRAPPER_NAME + ".exe")
                 .toAbsolutePath().toString());
         String logPath = psEscape(logFile.toAbsolutePath().toString());
-        Path homeFromLog = (logFile.toAbsolutePath().getParent() != null
-                && logFile.toAbsolutePath().getParent().getParent() != null)
-                ? logFile.toAbsolutePath().getParent().getParent()
-                : workDir.toAbsolutePath();
-        String bootMarker = psEscape(homeFromLog.resolve(BOOT_HEALTHY_MARKER_NAME).toString());
+        Path baseWorkDir = workDir != null
+                ? workDir.toAbsolutePath().normalize()
+                : (targetExe.toAbsolutePath().normalize().getParent() != null
+                        ? targetExe.toAbsolutePath().normalize().getParent()
+                        : Path.of("").toAbsolutePath().normalize());
+        Path targetHome = AgentConfigInitializer.resolveConfiguredAgentHome(baseWorkDir);
+        String bootMarker = psEscape(targetHome.resolve(BOOT_HEALTHY_MARKER_NAME).toAbsolutePath().toString());
         String svc = psEscape(serviceName);
         String psRequireMarker = requireBootMarker ? "$true" : "$false";
 

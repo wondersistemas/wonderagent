@@ -87,12 +87,47 @@ if (-not $SkipNativeBuild) {
     Write-Host "[1/3] Pulando build Native Image (-SkipNativeBuild)" -ForegroundColor DarkGray
 }
 
-$RunnerExe = Get-ChildItem -Path (Join-Path $RepoRoot "target") -Filter "wonderagent-*-runner.exe" | Select-Object -First 1
+$ExactRunner = Join-Path $RepoRoot "target\wonderagent-$Version-runner.exe"
+if (Test-Path $ExactRunner) {
+    $RunnerExe = Get-Item -LiteralPath $ExactRunner
+} else {
+    $RunnerExe = Get-ChildItem -Path (Join-Path $RepoRoot "target") -Filter "wonderagent-*-runner.exe" |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 1
+}
 if (-not $RunnerExe) {
     throw "Executavel target\wonderagent-*-runner.exe nao encontrado. Execute sem -SkipNativeBuild."
 }
-Copy-Item -Path $RunnerExe.FullName -Destination (Join-Path $DistDir "wonderagent.exe") -Force
+$DistAgentExe = Join-Path $DistDir "wonderagent.exe"
+Copy-Item -Path $RunnerExe.FullName -Destination $DistAgentExe -Force
 Write-Host "    Copiado: $($RunnerExe.Name) -> dist\wonderagent.exe"
+
+# Confere a versao embutida no binario (especialmente importante com -SkipNativeBuild -Version X)
+$PrevDisableExt = $env:WONDER_DISABLE_EXTERNAL_CONFIG
+$PrevConsoleLog = $env:QUARKUS_LOG_CONSOLE_ENABLE
+$PrevFileLog    = $env:QUARKUS_LOG_FILE_ENABLE
+try {
+    $env:WONDER_DISABLE_EXTERNAL_CONFIG = "true"
+    $env:QUARKUS_LOG_CONSOLE_ENABLE = "false"
+    $env:QUARKUS_LOG_FILE_ENABLE = "false"
+    $RawVerLines = & $DistAgentExe --version 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Falha ao consultar wonderagent.exe --version (exit $LASTEXITCODE)"
+    }
+} finally {
+    $env:WONDER_DISABLE_EXTERNAL_CONFIG = $PrevDisableExt
+    $env:QUARKUS_LOG_CONSOLE_ENABLE = $PrevConsoleLog
+    $env:QUARKUS_LOG_FILE_ENABLE = $PrevFileLog
+}
+$EmbeddedVersion = ($RawVerLines |
+    ForEach-Object { "$_".Trim() } |
+    Where-Object { $_ -and $_ -notmatch '^\[?io\.quarkus' -and $_ -notmatch '\sINFO\s' -and $_ -notmatch '\sWARN\s' -and $_ -notmatch '^WARNING:' } |
+    Select-Object -Last 1)
+if ([string]::IsNullOrWhiteSpace($EmbeddedVersion) -or ($EmbeddedVersion -ne $Version -and -not $EmbeddedVersion.EndsWith(" $Version"))) {
+    Remove-Item -Path $DistAgentExe -Force -ErrorAction SilentlyContinue
+    throw "Versao embutida em dist\wonderagent.exe ('$EmbeddedVersion') difere de -Version '$Version'. Recompile sem -SkipNativeBuild."
+}
+Write-Host "    Versao embutida confirmada: $EmbeddedVersion" -ForegroundColor DarkGray
 
 # 3. Baixa WinSW-x64.exe se nao estiver em cache
 $WinSwDest = Join-Path $DistDir "winsw.exe"

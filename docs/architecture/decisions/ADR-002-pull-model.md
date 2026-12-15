@@ -22,7 +22,7 @@ Toda comunicação é HTTPS de saída, porta 443.
 
 - Latência de até 1 intervalo de poll para deploy chegar (padrão: 5 minutos)
 - Sem capacidade de push imediato do servidor central
-  - Mitigação: `wonderagent.exe check` pode ser executado manualmente via RDP
+  - Mitigação: `wonderagent.exe verif_atualizacao` pode ser executado manualmente via RDP
 
 ## Alternativas consideradas
 

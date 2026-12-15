@@ -1,5 +1,7 @@
 package br.com.wonder.agent.driver.wildfly;
 
+import br.com.wonder.agent.core.service.WinSwServiceManager;
+import br.com.wonder.agent.core.service.WinSwServiceManager.ServiceState;
 import br.com.wonder.agent.model.deploy.Artifact;
 import br.com.wonder.agent.model.deploy.DeployResult;
 import br.com.wonder.agent.model.deploy.HealthStatus;
@@ -77,8 +79,18 @@ public class WildflyDriver implements RuntimeDriver {
 
     private static final int WINDOWS_PID_PROBE_TIMEOUT_SECONDS = 8;
     private static final long WINDOWS_NEGATIVE_PID_CACHE_TTL_MS = 10_000L;
+    private static final int MIN_STOPPED_PROBES_BEFORE_EARLY_EXIT = 3;
+
+    record CommandResult(int exitCode, String output) {}
+
+    // Visíveis no pacote para testes determinísticos sem sleeps longos
+    long statePollIntervalMs = 2_000L;
+    long startSpawnGraceMs = 15_000L;
+    long partialGraceMs = 6_000L;
+
     private volatile long cachedWindowsPid = -1L;
     private volatile long lastNegativeWindowsPidProbeMs = 0L;
+    private final ThreadLocal<Boolean> bypassNegativePidCache = ThreadLocal.withInitial(() -> Boolean.FALSE);
 
     @Override
     public String getRuntimeType() {
@@ -186,20 +198,33 @@ public class WildflyDriver implements RuntimeDriver {
             log.error("WildFly não encontrado em {} — execute 'provision' antes de fazer deploy", wildflyHome);
             return false;
         }
-        log.info("Iniciando WildFly (timeout={}s, home={})", startTimeoutSeconds, wildflyHome);
+        log.info("Iniciando WildFly (timeout={}s, home={}, serviceMode={})",
+                startTimeoutSeconds, wildflyHome, serviceMode);
+        Instant waitStart = Instant.now();
+        long deadlineMs = System.currentTimeMillis() + (Math.max(1, startTimeoutSeconds) * 1000L);
         try {
-            ProcessBuilder pb;
             if (serviceMode) {
                 String svc = effectiveServiceName();
-                pb = isLinux()
-                        ? new ProcessBuilder("systemctl", "start", svc.toLowerCase())
-                        : new ProcessBuilder("sc", "start", svc);
+                if (isLinux()) {
+                    CommandResult res = execServiceCommand(
+                            java.util.List.of("systemctl", "start", svc.toLowerCase()),
+                            Math.max(5, startTimeoutSeconds));
+                    if (res.exitCode() != 0) {
+                        log.error("Falha ao iniciar serviço '{}' via systemctl (código {}): {}",
+                                svc.toLowerCase(), res.exitCode(), res.output());
+                        return false;
+                    }
+                } else if (!startWindowsService(svc, deadlineMs)) {
+                    return false;
+                }
             } else if (isLinux()) {
                 String envExports = buildEnvExports();
-                pb = new ProcessBuilder("bash", "-c",
+                ProcessBuilder pb = new ProcessBuilder("bash", "-c",
                         envExports + "nohup " + wildflyHome + "/bin/standalone.sh > /dev/null 2>&1 &");
+                pb.directory(Path.of(wildflyHome).toFile());
+                launchDirectProcess(pb, true);
             } else {
-                pb = new ProcessBuilder(wildflyHome + "/bin/standalone.bat");
+                ProcessBuilder pb = new ProcessBuilder(wildflyHome + "/bin/standalone.bat");
                 loadWildflyEnvInto(pb.environment());
                 // Sem isso, o WildFly bloqueia ao encher o buffer do pipe de stdout/stderr assim
                 // que o boot gera muito log (WAR grande) — ninguém aqui drena esses streams, e o
@@ -207,15 +232,17 @@ public class WildflyDriver implements RuntimeDriver {
                 // O branch Linux já evita isso via "> /dev/null 2>&1".
                 pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
                 pb.redirectError(ProcessBuilder.Redirect.DISCARD);
+                pb.directory(Path.of(wildflyHome).toFile());
+                launchDirectProcess(pb, false);
             }
-            pb.directory(Path.of(wildflyHome).toFile()).start();
-            Instant waitStart = Instant.now();
-            boolean started = waitForState(RuntimeState.RUNNING, startTimeoutSeconds);
+            int remainingSeconds = Math.max(1,
+                    (int) Math.ceil((deadlineMs - System.currentTimeMillis()) / 1000.0));
+            boolean started = waitForState(RuntimeState.RUNNING, remainingSeconds);
             if (!started) {
                 // Elapsed real, não o timeout configurado: waitForState também aborta antes do prazo
                 // ao detectar estado terminal (STOPPED/PARTIAL), e "em 300s" mascarava esse caso.
                 long elapsed = Duration.between(waitStart, Instant.now()).toSeconds();
-                RuntimeState current = detectState();
+                RuntimeState current = detectStateWithoutNegativeCache();
                 log.error("WildFly não atingiu estado RUNNING após {}s (timeout configurado={}s) — estado atual: {}",
                         elapsed, startTimeoutSeconds, current);
                 if (current == RuntimeState.PARTIAL) logDeploymentFailure();
@@ -227,23 +254,156 @@ public class WildflyDriver implements RuntimeDriver {
         }
     }
 
+    private boolean startWindowsService(String svc, long deadlineMs) {
+        long stopWaitCap = Math.min(deadlineMs, System.currentTimeMillis() + 30_000L);
+        if (queryWindowsServiceState(svc) == ServiceState.STOP_PENDING) {
+            log.info("Serviço Windows '{}' ainda em STOP_PENDING — aguardando conclusão antes de sc start", svc);
+            waitForWindowsServiceNotStopping(svc, stopWaitCap);
+        }
+
+        CommandResult res = execServiceCommand(java.util.List.of("sc.exe", "start", svc), 30);
+        if (res.exitCode() == 0) {
+            return true;
+        }
+
+        // Código 1056 = ERROR_SERVICE_ALREADY_RUNNING (também retornado pelo SCM quando o wrapper ainda está em STOP_PENDING)
+        if (res.exitCode() == 1056) {
+            ServiceState st = queryWindowsServiceState(svc);
+            if (st == ServiceState.STOP_PENDING) {
+                log.info("sc start '{}' retornou 1056 com serviço em STOP_PENDING — aguardando STOPPED para retentar", svc);
+                waitForWindowsServiceNotStopping(svc, Math.min(deadlineMs, System.currentTimeMillis() + 30_000L));
+                st = queryWindowsServiceState(svc);
+            }
+            if (st == ServiceState.STOPPED) {
+                res = execServiceCommand(java.util.List.of("sc.exe", "start", svc), 30);
+                if (res.exitCode() == 0) {
+                    return true;
+                }
+                st = queryWindowsServiceState(svc);
+            }
+            if (st.isRunningOrStarting()) {
+                log.info("Serviço Windows '{}' já está iniciando/em execução ({}) — aguardando WildFly responder", svc, st);
+                return true;
+            }
+        }
+
+        log.error("Falha ao iniciar serviço Windows '{}' via sc.exe (código {}): {}",
+                svc, res.exitCode(), res.output());
+        return false;
+    }
+
+    private void waitForWindowsServiceNotStopping(String svc, long capDeadlineMs) {
+        long stepMs = Math.max(50L, Math.min(500L, statePollIntervalMs));
+        while (System.currentTimeMillis() < capDeadlineMs) {
+            ServiceState st = queryWindowsServiceState(svc);
+            if (st != ServiceState.STOP_PENDING) {
+                return;
+            }
+            try {
+                Thread.sleep(stepMs);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+    }
+
+    private boolean waitForWindowsServiceStopped(String svc, long deadlineMs) {
+        // Garante ao menos uma pequena janela para o wrapper WinSW encerrar logo após o término do java.exe
+        long effectiveDeadline = Math.max(deadlineMs, System.currentTimeMillis() + Math.min(5_000L, statePollIntervalMs * 3));
+        long stepMs = Math.max(50L, Math.min(500L, statePollIntervalMs));
+        ServiceState last = queryWindowsServiceState(svc);
+        while (last.isActiveOrTransitioning() && System.currentTimeMillis() < effectiveDeadline) {
+            try {
+                Thread.sleep(stepMs);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+            last = queryWindowsServiceState(svc);
+        }
+        if (last.isActiveOrTransitioning()) {
+            log.warn("JVM do WildFly encerrou, mas serviço Windows '{}' permaneceu em {} após timeout", svc, last);
+            return false;
+        }
+        return true;
+    }
+
+    void launchDirectProcess(ProcessBuilder pb, boolean waitForLauncherExit) throws IOException {
+        Process p = pb.start();
+        if (waitForLauncherExit) {
+            try {
+                p.waitFor(10, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    ServiceState queryWindowsServiceState(String svc) {
+        return WinSwServiceManager.inspectWindowsService(svc);
+    }
+
+    CommandResult execServiceCommand(java.util.List<String> command, int timeoutSeconds) {
+        Process p = null;
+        try {
+            ProcessBuilder pb = new ProcessBuilder(command).redirectErrorStream(true);
+            if (wildflyHome != null && Files.isDirectory(Path.of(wildflyHome))) {
+                pb.directory(Path.of(wildflyHome).toFile());
+            }
+            p = pb.start();
+            Process proc = p;
+            java.util.concurrent.CompletableFuture<byte[]> stdoutFuture =
+                    java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                        try (var in = proc.getInputStream()) {
+                            return in.readAllBytes();
+                        } catch (IOException e) {
+                            return new byte[0];
+                        }
+                    });
+            if (!p.waitFor(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                return new CommandResult(-1, "timeout após " + timeoutSeconds + "s");
+            }
+            byte[] out = stdoutFuture.get(2, java.util.concurrent.TimeUnit.SECONDS);
+            return new CommandResult(p.exitValue(),
+                    new String(out, java.nio.charset.StandardCharsets.UTF_8).trim());
+        } catch (InterruptedException e) {
+            if (p != null) p.destroyForcibly();
+            Thread.currentThread().interrupt();
+            return new CommandResult(-1, "interrompido");
+        } catch (Exception e) {
+            if (p != null) p.destroyForcibly();
+            return new CommandResult(-1, e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+        }
+    }
+
     @Override
     public boolean stop() {
         invalidateWindowsPidCache();
         log.info("Parando WildFly (timeout={}s, serviceMode={})", stopTimeoutSeconds, serviceMode);
+        long deadlineMs = System.currentTimeMillis() + (Math.max(1, stopTimeoutSeconds) * 1000L);
         try {
             if (serviceMode) {
                 String svc = effectiveServiceName();
-                ProcessBuilder pb = isLinux()
-                        ? new ProcessBuilder("systemctl", "stop", svc.toLowerCase())
-                        : new ProcessBuilder("sc", "stop", svc);
-                pb.start().waitFor();
+                if (isLinux()) {
+                    execServiceCommand(java.util.List.of("systemctl", "stop", svc.toLowerCase()),
+                            Math.max(5, stopTimeoutSeconds));
+                } else {
+                    execServiceCommand(java.util.List.of("sc.exe", "stop", svc), 15);
+                }
             } else {
                 shutdownViaManagementApi();
             }
-            boolean stopped = waitForState(RuntimeState.STOPPED, stopTimeoutSeconds);
+            int remainingSeconds = Math.max(1,
+                    (int) Math.ceil((deadlineMs - System.currentTimeMillis()) / 1000.0));
+            boolean stopped = waitForState(RuntimeState.STOPPED, remainingSeconds);
+            if (stopped && serviceMode && !isLinux()) {
+                stopped = waitForWindowsServiceStopped(effectiveServiceName(), deadlineMs);
+            }
             if (!stopped) {
-                log.error("WildFly não atingiu estado STOPPED em {}s — estado atual: {}", stopTimeoutSeconds, detectState());
+                log.error("WildFly não atingiu estado STOPPED em {}s — estado atual: {}",
+                        stopTimeoutSeconds, detectStateWithoutNegativeCache());
             }
             return stopped;
         } catch (Exception e) {
@@ -310,7 +470,10 @@ public class WildflyDriver implements RuntimeDriver {
         }
 
         long now = System.currentTimeMillis();
-        if (now - lastNegativeWindowsPidProbeMs < WINDOWS_NEGATIVE_PID_CACHE_TTL_MS && !isManagementPortOpen()) {
+        boolean allowNegativeCache = !Boolean.TRUE.equals(bypassNegativePidCache.get());
+        if (allowNegativeCache
+                && now - lastNegativeWindowsPidProbeMs < WINDOWS_NEGATIVE_PID_CACHE_TTL_MS
+                && !isManagementPortOpen()) {
             return OptionalLong.empty();
         }
 
@@ -330,7 +493,7 @@ public class WildflyDriver implements RuntimeDriver {
         return OptionalLong.empty();
     }
 
-    private OptionalLong findWildflyPidViaCim() {
+    OptionalLong findWildflyPidViaCim() {
         String psCommand = buildCimPidCommand(jbossModulesJarPath());
         Optional<String> out = runCommandWithTimeout(
                 java.util.List.of("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", psCommand),
@@ -372,7 +535,7 @@ public class WildflyDriver implements RuntimeDriver {
     }
 
     // Fallback legado via wmic (Windows Server 2012/2016/2019 caso PowerShell falhe).
-    private OptionalLong findWildflyPidViaWmic() {
+    OptionalLong findWildflyPidViaWmic() {
         String jar = jbossModulesJarPath().replace("\\", "\\\\");
         String filter = "name='java.exe' and commandline like '%" + jar + "%'";
         Optional<String> out = runCommandWithTimeout(
@@ -572,7 +735,7 @@ public class WildflyDriver implements RuntimeDriver {
         log.info("Comando de shutdown enviado via management API (com autenticação)");
     }
 
-    private boolean isLinux() {
+    boolean isLinux() {
         return System.getProperty("os.name").toLowerCase().contains("linux");
     }
 
@@ -798,28 +961,63 @@ public class WildflyDriver implements RuntimeDriver {
         return "FAILED".equals(scan.status()) || "STOPPED".equals(scan.status());
     }
 
+    private RuntimeState detectStateWithoutNegativeCache() {
+        bypassNegativePidCache.set(Boolean.TRUE);
+        try {
+            return detectState();
+        } finally {
+            bypassNegativePidCache.remove();
+        }
+    }
+
     private boolean waitForState(RuntimeState expected, int timeoutSeconds) {
-        long deadline = System.currentTimeMillis() + (timeoutSeconds * 1000L);
-        // Janela de graça: STOPPED logo após disparar o processo é esperado enquanto a JVM carrega.
-        // Só tratamos STOPPED/PARTIAL como terminais após esta janela.
-        long earlyExitAllowedAt = System.currentTimeMillis() + 6_000;
+        long startMs = System.currentTimeMillis();
+        long deadline = startMs + (timeoutSeconds * 1000L);
+        long spawnGraceDeadline = startMs + startSpawnGraceMs;
+        long partialExitAllowedAt = startMs + partialGraceMs;
         RuntimeState last = null;
+        boolean sawProcessAlive = false;
+        int consecutiveUnseenStoppedProbes = 0;
+
         while (System.currentTimeMillis() < deadline) {
-            RuntimeState current = detectState();
+            // Durante transições ativas (start/stop/forceKill), nunca usa cache negativo de PID do Windows:
+            // caso contrário, um probe em t=0 antes do java.exe subir congelaria STOPPED por 10s e abortaria start().
+            RuntimeState current = detectStateWithoutNegativeCache();
             if (current != last) {
                 log.debug("waitForState: estado={} aguardando={}", current, expected);
                 last = current;
             }
             if (current == expected) return true;
-            // Ao aguardar RUNNING: STOPPED e PARTIAL são terminais — processo morreu ou deploy falhou.
-            // Continuar esperando só faz sentido em HUNG/UNKNOWN (transitório).
-            if (expected == RuntimeState.RUNNING
-                    && System.currentTimeMillis() > earlyExitAllowedAt
-                    && (current == RuntimeState.STOPPED || current == RuntimeState.PARTIAL)) {
-                log.warn("waitForState: estado terminal {} detectado enquanto aguardava {} — abortando", current, expected);
+
+            if (expected == RuntimeState.RUNNING) {
+                if (current != RuntimeState.STOPPED && current != RuntimeState.UNKNOWN) {
+                    sawProcessAlive = true;
+                    consecutiveUnseenStoppedProbes = 0;
+                }
+                if (current == RuntimeState.PARTIAL && System.currentTimeMillis() > partialExitAllowedAt) {
+                    log.warn("waitForState: estado terminal PARTIAL detectado enquanto aguardava RUNNING — abortando");
+                    return false;
+                }
+                if (current == RuntimeState.STOPPED) {
+                    if (sawProcessAlive) {
+                        log.warn("waitForState: processo WildFly encerrou prematuramente (STOPPED após já ter iniciado) — abortando");
+                        return false;
+                    }
+                    consecutiveUnseenStoppedProbes++;
+                    if (System.currentTimeMillis() > spawnGraceDeadline
+                            && consecutiveUnseenStoppedProbes >= MIN_STOPPED_PROBES_BEFORE_EARLY_EXIT) {
+                        log.warn("waitForState: processo WildFly não apareceu após {}s ({} sondagens reais) — abortando",
+                                (System.currentTimeMillis() - startMs) / 1000L, consecutiveUnseenStoppedProbes);
+                        return false;
+                    }
+                }
+            }
+            try {
+                Thread.sleep(statePollIntervalMs);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
                 return false;
             }
-            try { Thread.sleep(2000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
         }
         log.warn("waitForState: timeout após {}s aguardando {} — estado atual: {}", timeoutSeconds, expected, last);
         return false;
@@ -856,11 +1054,26 @@ public class WildflyDriver implements RuntimeDriver {
                 if (line.startsWith("#") || line.isBlank()) continue;
                 int eq = line.indexOf('=');
                 if (eq <= 0) continue;
-                env.put(line.substring(0, eq).trim(), line.substring(eq + 1).trim());
+                String key = line.substring(0, eq).trim();
+                String val = normalizeWildflyEnvValue(key, line.substring(eq + 1).trim());
+                env.put(key, val);
             }
         } catch (IOException e) {
             log.warn("Não foi possível carregar {} no ambiente do processo: {}", envFile, e.getMessage());
         }
+    }
+
+    static String normalizeWildflyEnvValue(String key, String rawValue) {
+        if (rawValue == null || rawValue.length() < 2) return rawValue;
+        String upperKey = key != null ? key.toUpperCase(java.util.Locale.ROOT) : "";
+        boolean isSecret = upperKey.contains("PASSWORD") || upperKey.contains("SECRET") || upperKey.contains("TOKEN");
+        if (!isSecret
+                && rawValue.startsWith("\"")
+                && rawValue.endsWith("\"")
+                && !rawValue.substring(1, rawValue.length() - 1).contains("\"")) {
+            return rawValue.substring(1, rawValue.length() - 1);
+        }
+        return rawValue;
     }
 
     // Lê uma variável do {wildfly.home}/.env (formato KEY=VALUE, linhas com # ignoradas).

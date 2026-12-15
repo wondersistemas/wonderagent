@@ -321,4 +321,37 @@ class WonderAgentCommandTest {
             org.mockito.Mockito.verifyNoInteractions(driver);
         }
     }
+
+    @Nested
+    class DownloadCommandTest {
+        @Mock AgentOrchestrator orchestrator;
+        @InjectMocks WonderAgentCommand.DownloadCommand command;
+
+        @Test
+        void call_adquireLockExclusivoEDelegaParaDownloadArtifactOnly() {
+            when(orchestrator.tryRunExclusive(any())).thenAnswer(inv -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
+            when(orchestrator.downloadArtifactOnly(any())).thenReturn(true);
+
+            assertThat(command.call()).isEqualTo(ExitCode.OK);
+            verify(orchestrator).tryRunExclusive(any());
+            verify(orchestrator).downloadArtifactOnly(any());
+            verify(orchestrator, never()).update(any());
+        }
+
+        @Test
+        void call_quandoLockOcupadoOuDownloadFalha_retornaExitCodeNaoZero() {
+            when(orchestrator.tryRunExclusive(any())).thenReturn(false);
+            assertThat(command.call()).isEqualTo(ExitCode.SOFTWARE);
+
+            when(orchestrator.tryRunExclusive(any())).thenAnswer(inv -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
+            when(orchestrator.downloadArtifactOnly(any())).thenReturn(false);
+            assertThat(command.call()).isEqualTo(ExitCode.SOFTWARE);
+        }
+    }
 }
