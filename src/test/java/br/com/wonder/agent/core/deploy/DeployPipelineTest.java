@@ -144,7 +144,7 @@ class DeployPipelineTest {
         DeployResult result = pipeline.execute(artifact);
 
         assertThat(result.success()).isFalse();
-        assertThat(result.failureReason()).contains("timeout");
+        assertThat(result.failureReason()).contains("não atingiu RUNNING").contains("STOPPED");
         verify(driver, never()).healthCheckWithRetry();
     }
 

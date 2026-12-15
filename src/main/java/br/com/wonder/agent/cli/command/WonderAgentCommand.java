@@ -181,7 +181,8 @@ public class WonderAgentCommand implements Runnable {
 
         @Override
         public Integer call() {
-            return orchestrator.pollNow(System.out::println) ? ExitCode.OK : ExitCode.SOFTWARE;
+            return orchestrator.pollNowWithOutcome(System.out::println) == AgentOrchestrator.PollOutcome.SUCCESS
+                    ? ExitCode.OK : ExitCode.SOFTWARE;
         }
     }
 
@@ -244,13 +245,15 @@ public class WonderAgentCommand implements Runnable {
                     null,
                     warFile
             );
-            boolean ran = orchestrator.tryRunExclusive(() -> orchestrator.deployArtifact(artifact, System.out::println));
+            java.util.concurrent.atomic.AtomicBoolean deployed = new java.util.concurrent.atomic.AtomicBoolean(false);
+            boolean ran = orchestrator.tryRunExclusive(
+                    () -> deployed.set(orchestrator.deployArtifact(artifact, System.out::println)));
             if (!ran) {
                 System.err.println("ERRO: outra operação do WonderAgent já está em andamento (lock "
                         + AgentOrchestrator.ORCHESTRATOR_LOCK_FILE + " ocupado).");
                 return ExitCode.SOFTWARE;
             }
-            return ExitCode.OK;
+            return deployed.get() ? ExitCode.OK : ExitCode.SOFTWARE;
         }
 
         private Path findWarInTempDir() throws IOException {

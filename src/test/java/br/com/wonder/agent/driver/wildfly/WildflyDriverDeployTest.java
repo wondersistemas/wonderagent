@@ -92,7 +92,19 @@ class WildflyDriverDeployTest {
         DeployResult result = driver.deploy(artifact(Path.of("/nonexistent/wnfe-war-2.5.0.war")));
 
         assertThat(result.success()).isFalse();
-        assertThat(result.failureReason()).contains("Falha ao copiar");
+        assertThat(result.failureReason()).contains("Falha ao copiar").contains("NoSuchFileException");
+    }
+
+    @Test
+    void deploy_quandoDiretorioDeDeploymentsNaoExiste_retornaFalhaIndicandoWildflyNaoProvisionado() throws Exception {
+        Path warSource = artifactDir.resolve("wnfe-war-2.5.0.war");
+        Files.writeString(warSource, "war-content");
+        setField(driver, "deployPath", tempDir.resolve("standalone/deployments").toString());
+
+        DeployResult result = driver.deploy(artifact(warSource));
+
+        assertThat(result.success()).isFalse();
+        assertThat(result.failureReason()).contains("não existe").contains("provision");
     }
 
     @Test

@@ -42,14 +42,20 @@ class WonderAgentCommandTest {
 
         @Test
         void call_quandoPollNowExecuta_retornaZero() {
-            when(orchestrator.pollNow(any())).thenReturn(true);
+            when(orchestrator.pollNowWithOutcome(any())).thenReturn(AgentOrchestrator.PollOutcome.SUCCESS);
             assertThat(command.call()).isEqualTo(ExitCode.OK);
-            verify(orchestrator).pollNow(any());
+            verify(orchestrator).pollNowWithOutcome(any());
         }
 
         @Test
         void call_quandoPollNowPuladoPorConcorrencia_retornaExitCodeNaoZero() {
-            when(orchestrator.pollNow(any())).thenReturn(false);
+            when(orchestrator.pollNowWithOutcome(any())).thenReturn(AgentOrchestrator.PollOutcome.BUSY);
+            assertThat(command.call()).isEqualTo(ExitCode.SOFTWARE);
+        }
+
+        @Test
+        void call_quandoDeployFalha_retornaExitCodeNaoZero() {
+            when(orchestrator.pollNowWithOutcome(any())).thenReturn(AgentOrchestrator.PollOutcome.FAILURE);
             assertThat(command.call()).isEqualTo(ExitCode.SOFTWARE);
         }
     }

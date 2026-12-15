@@ -48,6 +48,16 @@ public class AgentOrchestrator {
 
     public static final String ORCHESTRATOR_LOCK_FILE = ".orchestrator.lock";
 
+    /** Resultado de um ciclo manual de poll. */
+    public enum PollOutcome {
+        /** Ciclo executou e terminou sem falha (inclui "já está na última versão"). */
+        SUCCESS,
+        /** Ciclo executou mas alguma etapa (consulta, download, provisionamento ou deploy) falhou. */
+        FAILURE,
+        /** Ciclo não executou: outro ciclo em andamento ou shutdown. */
+        BUSY
+    }
+
     @Inject CentralClient centralClient;
     @Inject DeployPipeline deployPipeline;
     @Inject RuntimeDriver driver;
@@ -228,17 +238,27 @@ public class AgentOrchestrator {
      * @return {@code true} se o ciclo executou; {@code false} se ignorado por concorrência ou shutdown.
      */
     public boolean pollNow(Consumer<String> progress) {
+        return pollNowWithOutcome(progress) != PollOutcome.BUSY;
+    }
+
+    /**
+     * Como {@link #pollNow(Consumer)}, mas distingue ciclo concluído com sucesso de ciclo que executou
+     * e falhou — necessário para o painel web e a CLI não reportarem "concluído" após um deploy com erro.
+     */
+    public PollOutcome pollNowWithOutcome(Consumer<String> progress) {
         if (shuttingDown.get()) {
             log.debug("Shutdown em curso — pollNow ignorado");
             progress.accept("Encerramento em curso — ciclo cancelado.");
-            return false;
+            return PollOutcome.BUSY;
         }
-        boolean ran = tryRunExclusive(() -> doPoll(progress));
+        AtomicBoolean succeeded = new AtomicBoolean(false);
+        boolean ran = tryRunExclusive(() -> succeeded.set(doPoll(progress)));
         if (!ran) {
             log.info("Ciclo de poll já em execução — solicitação manual ignorada (clientId={})", clientId);
             progress.accept("Já existe um ciclo de verificação/deploy em andamento.");
+            return PollOutcome.BUSY;
         }
-        return ran;
+        return succeeded.get() ? PollOutcome.SUCCESS : PollOutcome.FAILURE;
     }
 
     void poll() {
@@ -252,7 +272,9 @@ public class AgentOrchestrator {
         }
         boolean ran = tryRunExclusive(() -> {
             log.debug("Iniciando ciclo de poll — clientId={}", clientId);
-            doPoll(msg -> {});
+            if (!doPoll(msg -> {})) {
+                log.warn("Ciclo de poll terminou com falha — clientId={}", clientId);
+            }
         });
         if (!ran) {
             log.debug("Ciclo anterior (ou outro processo) ainda em execução, pulando — clientId={}", clientId);
@@ -266,28 +288,41 @@ public class AgentOrchestrator {
      * @return o artefato baixado, ou vazio se já está na última versão (ou se auto-update foi iniciado)
      */
     public Optional<Artifact> update(Consumer<String> progress) {
+        return checkForUpdate(progress).artifact();
+    }
+
+    private record UpdateOutcome(boolean succeeded, Optional<Artifact> artifact) {
+        static UpdateOutcome failed() { return new UpdateOutcome(false, Optional.empty()); }
+    }
+
+    private UpdateOutcome checkForUpdate(Consumer<String> progress) {
         try {
             progress.accept("Verificando versão disponível no servidor central...");
             DesiredState desired = centralClient.fetchDesiredState(clientId);
 
             if (selfUpdater != null && selfUpdater.checkAndApply(desired, progress)) {
                 progress.accept("Auto-update do agente iniciado — encerrando ciclo atual.");
-                return Optional.empty();
+                return new UpdateOutcome(true, Optional.empty());
             }
 
+            boolean provisioningFailed = false;
             if (desired.wildflyVersion() != null) {
                 try {
                     wildflyProvisioner.ensureVersion(desired.wildflyVersion(), progress);
                 } catch (WildflyProvisioner.ProvisioningException e) {
                     log.error("Falha ao provisionar WildFly {}: {}", desired.wildflyVersion(), e.getMessage());
+                    progress.accept("ERRO no provisionamento do WildFly " + desired.wildflyVersion()
+                            + ": " + e.getMessage());
+                    provisioningFailed = true;
                 }
             }
 
-            return checkAndDownloadWar(desired, true, progress).artifact();
+            WarDownloadOutcome war = checkAndDownloadWar(desired, true, progress);
+            return new UpdateOutcome(war.succeeded() && !provisioningFailed, war.artifact());
         } catch (Exception e) {
             log.error("Erro ao verificar atualização", e);
             progress.accept("ERRO: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
-            return Optional.empty();
+            return UpdateOutcome.failed();
         }
     }
 
@@ -382,8 +417,10 @@ public class AgentOrchestrator {
 
     /**
      * Executa o deploy de um artefato já baixado.
+     *
+     * @return {@code true} se o deploy terminou com sucesso
      */
-    public void deployArtifact(Artifact artifact, Consumer<String> progress) {
+    public boolean deployArtifact(Artifact artifact, Consumer<String> progress) {
         try {
             progress.accept("Aplicando deploy...");
             DeployResult result = deployPipeline.execute(artifact);
@@ -395,14 +432,19 @@ public class AgentOrchestrator {
                 progress.accept("FALHA no deploy da versão " + artifact.version() + reason);
             }
             reportStatus(finalVersion, result);
+            return result.success();
         } catch (Exception e) {
             log.error("Erro inesperado ao fazer deploy da versão {}", artifact.version(), e);
             progress.accept("ERRO: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
+            return false;
         }
     }
 
-    private void doPoll(Consumer<String> progress) {
-        update(progress).ifPresent(artifact -> deployArtifact(artifact, progress));
+    /** @return {@code true} se o ciclo terminou sem falha */
+    private boolean doPoll(Consumer<String> progress) {
+        UpdateOutcome outcome = checkForUpdate(progress);
+        if (!outcome.succeeded()) return false;
+        return outcome.artifact().map(artifact -> deployArtifact(artifact, progress)).orElse(true);
     }
 
     private void reportStatus(String installedVersion, DeployResult lastResult) {

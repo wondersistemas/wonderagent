@@ -158,6 +158,14 @@ public class WildflyDriver implements RuntimeDriver {
     @Override
     public DeployResult deploy(Artifact artifact) {
         Instant start = Instant.now();
+        Path deployDir = Path.of(deployPath);
+        if (!Files.isDirectory(deployDir)) {
+            String reason = "Diretório de deployments não existe: " + deployDir.toAbsolutePath()
+                    + " — WildFly não provisionado? Execute 'provision' antes do deploy";
+            log.error(reason);
+            return DeployResult.failure(artifact.version(), Duration.between(start, Instant.now()),
+                    RuntimeState.STOPPED, RuntimeState.STOPPED, reason);
+        }
         try {
             Path target = Path.of(deployPath, artifactName);
             warnAboutForeignDeployments();
@@ -172,9 +180,12 @@ public class WildflyDriver implements RuntimeDriver {
             return DeployResult.success(artifact.version(), Duration.between(start, Instant.now()),
                     RuntimeState.STOPPED, RuntimeState.STOPPED);
         } catch (IOException e) {
+            // FileSystemException (NoSuchFile, AccessDenied...) só traz os caminhos em getMessage():
+            // sem o tipo da exceção a causa fica invisível no log e no painel.
+            log.error("Falha ao copiar artefato para {}", deployPath, e);
             return DeployResult.failure(artifact.version(), Duration.between(start, Instant.now()),
                     RuntimeState.STOPPED, RuntimeState.STOPPED,
-                    "Falha ao copiar artefato: " + e.getMessage());
+                    "Falha ao copiar artefato (" + e.getClass().getSimpleName() + "): " + e.getMessage());
         }
     }
 

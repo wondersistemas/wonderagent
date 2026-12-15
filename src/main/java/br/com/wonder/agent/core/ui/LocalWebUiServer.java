@@ -48,6 +48,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 /**
@@ -166,32 +167,42 @@ public class LocalWebUiServer {
             http.createContext("/api/logs", this::handleLogs);
             http.createContext("/api/activity", this::handleActivity);
             http.createContext("/api/actions/poll", ex -> handleAction(ex, "Verificar atualização",
-                    () -> orchestrator == null || orchestrator.pollNow(this::appendActivity)));
+                    () -> orchestrator == null ? ActionOutcome.OK
+                            : switch (orchestrator.pollNowWithOutcome(this::appendActivity)) {
+                                case SUCCESS -> ActionOutcome.OK;
+                                case FAILURE -> ActionOutcome.FAILED;
+                                case BUSY -> ActionOutcome.BUSY;
+                            }));
             http.createContext("/api/actions/provision", ex -> handleAction(ex, "Provisionar WildFly",
                     () -> runUnderOrchestratorLock(() -> {
                         try {
                             boolean changed = wildflyProvisioner.ensureLatestVersion(this::appendActivity);
                             if (!changed) appendActivity("WildFly já está na versão mais recente.");
+                            return true;
                         } catch (WildflyProvisioner.ProvisioningException e) {
                             appendActivity("ERRO no provisionamento: " + e.getMessage());
+                            return false;
                         }
                     })));
             http.createContext("/api/actions/start", ex -> handleAction(ex, "Iniciar WildFly",
                     () -> runUnderOrchestratorLock(() -> {
                         appendActivity("Iniciando WildFly...");
                         boolean ok = driver.start();
-                        appendActivity(ok ? "WildFly iniciado com sucesso." : "ERRO: WildFly não confirmou RUNNING no timeout.");
+                        appendActivity(ok ? "WildFly iniciado com sucesso."
+                                : "ERRO: WildFly não atingiu RUNNING — veja o agent.log e os logs do serviço WildFly.");
+                        return ok;
                     })));
             http.createContext("/api/actions/stop", ex -> handleAction(ex, "Parar WildFly",
                     () -> runUnderOrchestratorLock(() -> {
                         appendActivity("Parando WildFly...");
                         if (driver.stop()) {
                             appendActivity("WildFly parado com sucesso.");
-                        } else {
-                            appendActivity("stop() expirou — tentando forceKill...");
-                            boolean killed = driver.forceKill();
-                            appendActivity(killed ? "WildFly encerrado forçadamente." : "AVISO: WildFly pode ainda estar rodando.");
+                            return true;
                         }
+                        appendActivity("stop() expirou — tentando forceKill...");
+                        boolean killed = driver.forceKill();
+                        appendActivity(killed ? "WildFly encerrado forçadamente." : "AVISO: WildFly pode ainda estar rodando.");
+                        return killed;
                     })));
 
             http.start();
@@ -434,15 +445,23 @@ public class LocalWebUiServer {
         sendJson(ex, 200, payload);
     }
 
-    private boolean runUnderOrchestratorLock(Runnable task) {
+    /** Resultado de uma ação do painel: define o marcador final exibido na atividade. */
+    enum ActionOutcome { OK, FAILED, BUSY }
+
+    /**
+     * @param task retorna {@code true} se a ação teve sucesso
+     */
+    private ActionOutcome runUnderOrchestratorLock(BooleanSupplier task) {
         if (orchestrator == null) {
-            task.run();
-            return true;
+            return task.getAsBoolean() ? ActionOutcome.OK : ActionOutcome.FAILED;
         }
-        return orchestrator.tryRunExclusive(task);
+        AtomicBoolean ok = new AtomicBoolean(false);
+        boolean ran = orchestrator.tryRunExclusive(() -> ok.set(task.getAsBoolean()));
+        if (!ran) return ActionOutcome.BUSY;
+        return ok.get() ? ActionOutcome.OK : ActionOutcome.FAILED;
     }
 
-    private void handleAction(HttpExchange ex, String label, BooleanSupplier task)
+    private void handleAction(HttpExchange ex, String label, Supplier<ActionOutcome> task)
             throws IOException {
         if (!requireValidHost(ex, true)) return;
         if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
@@ -467,11 +486,10 @@ public class LocalWebUiServer {
         appendActivity("▶ Iniciando: " + label);
         actionExecutor.submit(() -> {
             try {
-                boolean ran = task.getAsBoolean();
-                if (ran) {
-                    appendActivity("✓ Concluído: " + label);
-                } else {
-                    appendActivity("⚠ Cancelado (" + label + "): orquestrador ocupado com outro ciclo.");
+                switch (task.get()) {
+                    case OK -> appendActivity("✓ Concluído: " + label);
+                    case FAILED -> appendActivity("✗ Falhou: " + label);
+                    case BUSY -> appendActivity("⚠ Cancelado (" + label + "): orquestrador ocupado com outro ciclo.");
                 }
             } catch (Exception e) {
                 log.error("Erro na ação '{}' via painel web", label, e);

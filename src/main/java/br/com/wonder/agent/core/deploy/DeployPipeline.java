@@ -61,10 +61,13 @@ public class DeployPipeline {
         Instant startedAt = Instant.now();
         log.info("Iniciando runtime após deploy");
         if (!driver.start()) {
-            String reason = "Runtime não iniciou dentro do timeout após deploy";
+            // start() também aborta antes do timeout (processo morreu, estado PARTIAL) — não afirmar timeout
+            RuntimeState stateAfter = driver.detectState();
+            String reason = "Runtime não atingiu RUNNING após deploy (estado atual: " + stateAfter
+                    + ") — veja o agent.log e os logs do serviço do runtime";
             log.error("Deploy falhou — {} (versão={})", reason, artifact.version());
             return DeployResult.failure(artifact.version(), Duration.between(start, Instant.now()),
-                    stateBefore, driver.detectState(), reason);
+                    stateBefore, stateAfter, reason);
         }
 
         log.info("Aguardando confirmação do scanner para versão={}", artifact.version());

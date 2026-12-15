@@ -166,7 +166,7 @@ class LocalWebUiServerTest {
 
     @Test
     void postPoll_comOriginLocalETokenAdmin_executaPollNowDeFormaAssincrona() throws Exception {
-        when(orchestrator.pollNow(any())).thenReturn(true);
+        when(orchestrator.pollNowWithOutcome(any())).thenReturn(AgentOrchestrator.PollOutcome.SUCCESS);
 
         HttpResponse<String> resp = http.send(
                 HttpRequest.newBuilder(uri("/api/actions/poll"))
@@ -177,13 +177,62 @@ class LocalWebUiServerTest {
                 HttpResponse.BodyHandlers.ofString());
 
         assertThat(resp.statusCode()).isEqualTo(202);
-        verify(orchestrator, timeout(2000)).pollNow(any());
+        verify(orchestrator, timeout(2000)).pollNowWithOutcome(any());
+        Thread.sleep(150);
+        HttpResponse<String> act = http.send(authenticatedGet("/api/activity"), HttpResponse.BodyHandlers.ofString());
+        assertThat(act.body()).contains("Concluído: Verificar atualização");
+    }
+
+    @Test
+    void postPoll_quandoDeployFalha_registraFalhaEmVezDeConcluido() throws Exception {
+        when(orchestrator.isBusy()).thenReturn(false);
+        when(orchestrator.pollNowWithOutcome(any())).thenReturn(AgentOrchestrator.PollOutcome.FAILURE);
+
+        HttpResponse<String> resp = http.send(
+                HttpRequest.newBuilder(uri("/api/actions/poll"))
+                        .header("Origin", "http://127.0.0.1:" + uiServer.getActivePort())
+                        .header(LocalWebUiServer.AUTH_HEADER, uiServer.getAuthToken())
+                        .POST(HttpRequest.BodyPublishers.noBody())
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(resp.statusCode()).isEqualTo(202);
+        verify(orchestrator, timeout(2000)).pollNowWithOutcome(any());
+
+        Thread.sleep(150);
+        HttpResponse<String> act = http.send(authenticatedGet("/api/activity"), HttpResponse.BodyHandlers.ofString());
+        assertThat(act.body()).contains("Falhou: Verificar atualização");
+        assertThat(act.body()).doesNotContain("Concluído: Verificar atualização");
+    }
+
+    @Test
+    void postStart_quandoWildflyNaoSobe_registraFalhaEmVezDeConcluido() throws Exception {
+        when(orchestrator.isBusy()).thenReturn(false);
+        when(orchestrator.tryRunExclusive(any())).thenAnswer(inv -> {
+            ((Runnable) inv.getArgument(0)).run();
+            return true;
+        });
+        when(driver.start()).thenReturn(false);
+
+        HttpResponse<String> resp = http.send(
+                HttpRequest.newBuilder(uri("/api/actions/start"))
+                        .header("Origin", "http://127.0.0.1:" + uiServer.getActivePort())
+                        .header(LocalWebUiServer.AUTH_HEADER, uiServer.getAuthToken())
+                        .POST(HttpRequest.BodyPublishers.noBody())
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(resp.statusCode()).isEqualTo(202);
+        verify(driver, timeout(2000)).start();
+
+        Thread.sleep(150);
+        HttpResponse<String> act = http.send(authenticatedGet("/api/activity"), HttpResponse.BodyHandlers.ofString());
+        assertThat(act.body()).contains("Falhou: Iniciar WildFly");
+        assertThat(act.body()).doesNotContain("Concluído: Iniciar WildFly");
     }
 
     @Test
     void postPoll_quandoOrchestratorRecusaNaCorrida_registraCanceladoEmVezDeConcluido() throws Exception {
         when(orchestrator.isBusy()).thenReturn(false);
-        when(orchestrator.pollNow(any())).thenReturn(false);
+        when(orchestrator.pollNowWithOutcome(any())).thenReturn(AgentOrchestrator.PollOutcome.BUSY);
 
         HttpResponse<String> resp = http.send(
                 HttpRequest.newBuilder(uri("/api/actions/poll"))
@@ -193,7 +242,7 @@ class LocalWebUiServerTest {
                         .build(),
                 HttpResponse.BodyHandlers.ofString());
         assertThat(resp.statusCode()).isEqualTo(202);
-        verify(orchestrator, timeout(2000)).pollNow(any());
+        verify(orchestrator, timeout(2000)).pollNowWithOutcome(any());
 
         // Aguarda a thread da ação finalizar o registro no log de atividade
         Thread.sleep(150);
