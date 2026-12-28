@@ -165,6 +165,75 @@ class LocalWebUiServerTest {
     }
 
     @Test
+    void getLogs_sourceWildfly_retornaServerLogDoWildfly() throws Exception {
+        Path wfLogDir = tempDir.resolve("wildfly").resolve("standalone").resolve("log");
+        Files.createDirectories(wfLogDir);
+        Files.writeString(wfLogDir.resolve("server.log"),
+                "10:00:00,000 INFO  [org.jboss.as] WFLYSRV0025: WildFly iniciado\n", StandardCharsets.UTF_8);
+
+        HttpResponse<String> resp = http.send(
+                authenticatedGet("/api/logs?source=wildfly&lines=50"),
+                HttpResponse.BodyHandlers.ofString());
+
+        assertThat(resp.statusCode()).isEqualTo(200);
+        assertThat(resp.body()).contains("WFLYSRV0025");
+        assertThat(resp.body()).contains("server.log");
+        assertThat(resp.body()).contains("\"source\":\"wildfly\"");
+    }
+
+    @Test
+    void getLogs_sourceServicoWildfly_leLogDoWrapperWinSw() throws Exception {
+        Path logsDir = tempDir.resolve("logs");
+        Files.createDirectories(logsDir);
+        Files.writeString(logsDir.resolve("WildFlyService.err.log"), "erro de start\n", StandardCharsets.UTF_8);
+
+        HttpResponse<String> resp = http.send(
+                authenticatedGet("/api/logs?source=wildfly-service-err"),
+                HttpResponse.BodyHandlers.ofString());
+
+        assertThat(resp.statusCode()).isEqualTo(200);
+        assertThat(resp.body()).contains("erro de start");
+    }
+
+    @Test
+    void getLogs_sourceServicoWildfly_usaLogpathDoXmlDoWrapper() throws Exception {
+        Path customLogs = tempDir.resolve("outro-workdir").resolve("logs");
+        Files.createDirectories(customLogs);
+        Files.writeString(customLogs.resolve("WildFlyService.out.log"), "saida do wrapper\n", StandardCharsets.UTF_8);
+        Files.writeString(tempDir.resolve("WildFlyService.xml"),
+                "<service><id>WildFly</id><logpath>" + customLogs.toAbsolutePath() + "</logpath></service>",
+                StandardCharsets.UTF_8);
+
+        HttpResponse<String> resp = http.send(
+                authenticatedGet("/api/logs?source=wildfly-service-out"),
+                HttpResponse.BodyHandlers.ofString());
+
+        assertThat(resp.statusCode()).isEqualTo(200);
+        assertThat(resp.body()).contains("saida do wrapper");
+    }
+
+    @Test
+    void tailLines_comFallback_decodificaCodepageNativaQuandoNaoForUtf8() throws Exception {
+        Path cp1252 = tempDir.resolve("cp1252.log");
+        Files.write(cp1252, "Não foi possível conectar\n".getBytes(java.nio.charset.Charset.forName("windows-1252")));
+        Path utf8 = tempDir.resolve("utf8.log");
+        Files.writeString(utf8, "Não foi possível conectar\n", StandardCharsets.UTF_8);
+        java.nio.charset.Charset fallback = java.nio.charset.Charset.forName("windows-1252");
+
+        assertThat(LocalWebUiServer.tailLines(cp1252, 10, fallback)).containsExactly("Não foi possível conectar");
+        assertThat(LocalWebUiServer.tailLines(utf8, 10, fallback)).containsExactly("Não foi possível conectar");
+    }
+
+    @Test
+    void getLogs_sourceDesconhecida_retorna400SemLerCaminhoArbitrario() throws Exception {
+        HttpResponse<String> resp = http.send(
+                authenticatedGet("/api/logs?source=..%2F..%2Fetc%2Fpasswd"),
+                HttpResponse.BodyHandlers.ofString());
+
+        assertThat(resp.statusCode()).isEqualTo(400);
+    }
+
+    @Test
     void postPoll_comOriginLocalETokenAdmin_executaPollNowDeFormaAssincrona() throws Exception {
         when(orchestrator.pollNowWithOutcome(any())).thenReturn(AgentOrchestrator.PollOutcome.SUCCESS);
 

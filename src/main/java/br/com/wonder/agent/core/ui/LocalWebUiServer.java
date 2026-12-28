@@ -5,6 +5,7 @@ import br.com.wonder.agent.core.db.DatabaseVersionReader;
 import br.com.wonder.agent.core.poll.AgentOrchestrator;
 import br.com.wonder.agent.core.provision.JdkProvisioner;
 import br.com.wonder.agent.core.provision.WildflyProvisioner;
+import br.com.wonder.agent.core.service.WinSwServiceManager;
 import br.com.wonder.agent.model.deploy.HealthStatus;
 import br.com.wonder.agent.model.driver.RuntimeDriver;
 import br.com.wonder.agent.model.state.RuntimeState;
@@ -24,6 +25,10 @@ import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -419,14 +424,43 @@ public class LocalWebUiServer {
         }
         if (!requireAuthenticated(ex)) return;
 
-        int maxLines = parseLinesParam(ex.getRequestURI().getQuery(), 200);
-        Path logFile = Path.of(agentHome, "logs", "agent.log");
-        List<String> lines = tailLines(logFile, maxLines);
+        String query = ex.getRequestURI().getQuery();
+        int maxLines = parseLinesParam(query, 200);
+        String source = parseStringParam(query, "source", LOG_SOURCE_AGENT);
+        Path logFile = resolveLogFile(source);
+        if (logFile == null) {
+            sendJson(ex, 400, Map.of("error", "Fonte de log desconhecida: " + source));
+            return;
+        }
+        // A saída de console capturada pelo WinSW vem na codepage nativa; os demais logs são UTF-8
+        boolean consoleLog = LOG_SOURCE_WILDFLY_OUT.equals(source) || LOG_SOURCE_WILDFLY_ERR.equals(source);
+        List<String> lines = tailLines(logFile, maxLines, consoleLog ? nativeConsoleCharset() : null);
         Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("source", source);
         payload.put("path", logFile.toAbsolutePath().toString());
         payload.put("exists", Files.exists(logFile));
         payload.put("lines", lines);
         sendJson(ex, 200, payload);
+    }
+
+    static final String LOG_SOURCE_AGENT = "agent";
+    static final String LOG_SOURCE_WILDFLY = "wildfly";
+    static final String LOG_SOURCE_WILDFLY_OUT = "wildfly-service-out";
+    static final String LOG_SOURCE_WILDFLY_ERR = "wildfly-service-err";
+
+    /**
+     * Mapeia a fonte (lista fechada — o cliente nunca informa caminho) para o arquivo de log.
+     * {@code null} se a fonte for desconhecida.
+     */
+    Path resolveLogFile(String source) {
+        return switch (source) {
+            case LOG_SOURCE_AGENT -> Path.of(agentHome, "logs", "agent.log");
+            case LOG_SOURCE_WILDFLY -> Path.of(wildflyHome, "standalone", "log", "server.log");
+            // stdout/stderr do wrapper WinSW do serviço WildFly (<logpath> do WildFlyService.xml)
+            case LOG_SOURCE_WILDFLY_OUT -> resolveWildflyWrapperLogDir().resolve(WinSwServiceManager.WILDFLY_WRAPPER_NAME + ".out.log");
+            case LOG_SOURCE_WILDFLY_ERR -> resolveWildflyWrapperLogDir().resolve(WinSwServiceManager.WILDFLY_WRAPPER_NAME + ".err.log");
+            default -> null;
+        };
     }
 
     private void handleActivity(HttpExchange ex) throws IOException {
@@ -572,10 +606,96 @@ public class LocalWebUiServer {
     }
 
     /**
+     * Decodifica como UTF-8 estrito; se houver sequência inválida e {@code fallback} for informado,
+     * decodifica com {@code fallback} (saída de console do Windows em cp1252/cp850).
+     */
+    static String decode(byte[] bytes, int offset, Charset fallback) {
+        int len = bytes.length - offset;
+        if (fallback == null || StandardCharsets.UTF_8.equals(fallback)) {
+            return new String(bytes, offset, len, StandardCharsets.UTF_8);
+        }
+        try {
+            return StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes, offset, len))
+                    .toString();
+        } catch (CharacterCodingException e) {
+            return new String(bytes, offset, len, fallback);
+        }
+    }
+
+    /**
+     * Charset nativo do sistema (codepage ANSI no Windows), usado pelo console de cmd/standalone.bat/java
+     * cuja saída o WinSW grava nos logs do wrapper.
+     */
+    static Charset nativeConsoleCharset() {
+        String name = System.getProperty("native.encoding");
+        if (name != null && !name.isBlank()) {
+            try {
+                return Charset.forName(name);
+            } catch (RuntimeException ignored) {
+                // cai no default abaixo
+            }
+        }
+        return Charset.defaultCharset();
+    }
+
+    /**
+     * Diretório onde o WinSW grava stdout/stderr do serviço WildFly: o {@code <logpath>} de
+     * {@code WildFlyService.xml}, procurado no diretório de trabalho do serviço ({@code install --work-dir},
+     * que é o CWD do agente em modo serviço), na pasta do executável e em {@code agent.home}.
+     * Fallback: {@code {agent.home}/logs}.
+     */
+    Path resolveWildflyWrapperLogDir() {
+        List<String> candidates = new ArrayList<>();
+        candidates.add(System.getProperty("user.dir"));
+        candidates.add(System.getProperty("wonder.default.home")); // Main.DEFAULT_HOME_PROP (pasta do .exe)
+        candidates.add(agentHome);
+        for (String candidate : candidates) {
+            if (candidate == null || candidate.isBlank()) continue;
+            Path dir;
+            try {
+                dir = Path.of(candidate);
+            } catch (RuntimeException e) {
+                continue;
+            }
+            Path xml = dir.resolve(WinSwServiceManager.WILDFLY_WRAPPER_NAME + ".xml");
+            if (!Files.isRegularFile(xml)) continue;
+            Optional<Path> logPath = readWinswLogPath(xml);
+            return logPath.orElse(dir.resolve("logs"));
+        }
+        return Path.of(agentHome, "logs");
+    }
+
+    private static final Pattern WINSW_LOGPATH = Pattern.compile("<logpath>\\s*([^<]+?)\\s*</logpath>");
+
+    static Optional<Path> readWinswLogPath(Path xml) {
+        try {
+            var m = WINSW_LOGPATH.matcher(Files.readString(xml, StandardCharsets.UTF_8));
+            if (!m.find()) return Optional.empty();
+            String raw = m.group(1)
+                    .replace("&lt;", "<").replace("&gt;", ">")
+                    .replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&");
+            return Optional.of(Path.of(raw));
+        } catch (IOException | RuntimeException e) {
+            return Optional.empty();
+        }
+    }
+
+    /**
      * Lê apenas o final do arquivo de log em blocos reversos (limitado a {@link #MAX_TAIL_BYTES}),
      * evitando carregar centenas de MB na memória quando {@code agent.log} cresce.
      */
     static List<String> tailLines(Path file, int maxLines) {
+        return tailLines(file, maxLines, null);
+    }
+
+    /**
+     * Como {@link #tailLines(Path, int)}, mas quando o conteúdo não for UTF-8 válido decodifica com
+     * {@code fallbackCharset} (ex: codepage ANSI/OEM do console Windows). {@code null} = sempre UTF-8.
+     */
+    static List<String> tailLines(Path file, int maxLines, Charset fallbackCharset) {
         if (file == null || !Files.isRegularFile(file) || maxLines <= 0) return List.of();
         try (RandomAccessFile raf = new RandomAccessFile(file.toFile(), "r")) {
             long length = raf.length();
@@ -607,14 +727,19 @@ public class LocalWebUiServer {
                 combined.write(chunks.get(i));
             }
 
-            String text = combined.toString(StandardCharsets.UTF_8);
+            byte[] bytes = combined.toByteArray();
+            int start = 0;
             // Se não lemos desde o início do arquivo, descarta a primeira linha potencialmente truncada no meio
+            // (no nível de bytes, para não decodificar um caractere multibyte cortado ao meio)
             if (pos > 0) {
-                int firstNl = text.indexOf('\n');
-                if (firstNl >= 0 && firstNl + 1 < text.length()) {
-                    text = text.substring(firstNl + 1);
+                for (int i = 0; i < bytes.length; i++) {
+                    if (bytes[i] == '\n') {
+                        if (i + 1 < bytes.length) start = i + 1;
+                        break;
+                    }
                 }
             }
+            String text = decode(bytes, start, fallbackCharset);
             if (text.endsWith("\r\n")) {
                 text = text.substring(0, text.length() - 2);
             } else if (text.endsWith("\n")) {
@@ -638,6 +763,18 @@ public class LocalWebUiServer {
                     int n = Integer.parseInt(part.substring("lines=".length()));
                     return Math.max(10, Math.min(n, 2000));
                 } catch (NumberFormatException ignored) {}
+            }
+        }
+        return defaultVal;
+    }
+
+    private static String parseStringParam(String query, String name, String defaultVal) {
+        if (query == null) return defaultVal;
+        String prefix = name + "=";
+        for (String part : query.split("&")) {
+            if (part.startsWith(prefix)) {
+                String v = part.substring(prefix.length()).trim();
+                return v.isEmpty() ? defaultVal : v;
             }
         }
         return defaultVal;
@@ -698,6 +835,7 @@ public class LocalWebUiServer {
                 .kv dt { color:var(--muted); }
                 .kv dd { margin:0; word-break:break-all; }
                 .hidden { display:none !important; }
+                select { background:#020617; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:6px 10px; font-size:12px; }
               </style>
             </head>
             <body>
@@ -753,8 +891,23 @@ public class LocalWebUiServer {
 
                   <div class="card">
                     <div class="row">
-                      <div class="label">Logs do Agente (<span id="logPath">-</span>)</div>
-                      <button class="sec" onclick="loadLogs()" style="padding:6px 10px;font-size:12px;">Recarregar Logs</button>
+                      <div class="label">Logs (<span id="logPath">-</span>)</div>
+                      <div class="row">
+                        <select id="logSource" onchange="loadLogs()">
+                          <option value="agent">Agente (agent.log)</option>
+                          <option value="wildfly">WildFly (server.log)</option>
+                          <option value="wildfly-service-out">Serviço WildFly (stdout)</option>
+                          <option value="wildfly-service-err">Serviço WildFly (stderr)</option>
+                        </select>
+                        <select id="logLines" onchange="loadLogs()">
+                          <option value="200">200 linhas</option>
+                          <option value="500">500 linhas</option>
+                          <option value="1000">1000 linhas</option>
+                          <option value="2000">2000 linhas</option>
+                        </select>
+                        <label class="sub" style="display:flex;align-items:center;gap:4px;margin:0;"><input type="checkbox" id="logAuto" /> Auto</label>
+                        <button class="sec" onclick="loadLogs()" style="padding:6px 10px;font-size:12px;">Recarregar Logs</button>
+                      </div>
                     </div>
                     <pre id="logBox">Carregando logs...</pre>
                   </div>
@@ -852,14 +1005,44 @@ public class LocalWebUiServer {
                   setButtonsDisabled(!!d.busy);
                   document.getElementById('busyLabel').textContent = d.busy ? ('Executando: ' + d.currentAction) : 'Pronto';
                 }
+                let logSeq = 0;
+                let logShownKey = null;
                 async function loadLogs() {
-                  const r = await apiFetch('/api/logs?lines=200');
-                  if (!r) return;
-                  const d = await r.json();
-                  document.getElementById('logPath').textContent = d.path;
+                  const src = document.getElementById('logSource').value;
+                  const n = document.getElementById('logLines').value;
+                  const key = src + '|' + n;
+                  const seq = ++logSeq;
                   const box = document.getElementById('logBox');
-                  box.textContent = d.exists ? (d.lines.join('\\n') || '(log vazio)') : '(arquivo de log ainda não criado)';
-                  box.scrollTop = box.scrollHeight;
+                  const pathEl = document.getElementById('logPath');
+                  let r;
+                  try {
+                    r = await apiFetch('/api/logs?source=' + encodeURIComponent(src) + '&lines=' + n);
+                  } catch (e) {
+                    if (seq !== logSeq) return;
+                    pathEl.textContent = '-';
+                    box.textContent = 'Falha ao carregar logs: ' + e;
+                    logShownKey = null;
+                    return;
+                  }
+                  // Respostas fora de ordem (troca de fonte / auto-refresh concorrente) são descartadas
+                  if (!r || seq !== logSeq) return;
+                  const d = await r.json().catch(() => ({}));
+                  if (seq !== logSeq) return;
+                  if (!r.ok) {
+                    pathEl.textContent = '-';
+                    box.textContent = d.error || ('Falha HTTP ' + r.status);
+                    logShownKey = null;
+                    return;
+                  }
+                  // Só acompanha o fim do log se o usuário já estava no fim ou se a fonte mudou
+                  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+                  const changed = logShownKey !== key;
+                  const prevTop = box.scrollTop;
+                  pathEl.textContent = d.path || '-';
+                  const lines = Array.isArray(d.lines) ? d.lines : [];
+                  box.textContent = d.exists ? (lines.join('\\n') || '(log vazio)') : '(arquivo de log ainda não criado)';
+                  logShownKey = key;
+                  box.scrollTop = (changed || nearBottom) ? box.scrollHeight : prevTop;
                 }
                 async function runAction(url) {
                   setButtonsDisabled(true);
@@ -878,6 +1061,7 @@ public class LocalWebUiServer {
                 refreshAll();
                 setInterval(() => { if (getToken()) loadActivity(); }, 3000);
                 setInterval(() => { if (getToken()) loadStatus(); }, 10000);
+                setInterval(() => { if (getToken() && document.getElementById('logAuto').checked) loadLogs(); }, 5000);
               </script>
             </body>
             </html>

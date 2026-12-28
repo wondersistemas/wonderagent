@@ -210,6 +210,17 @@ Inicia o painel web local em `http://127.0.0.1:<porta>` em modo interativo (loop
 > wonderagent.exe ui --port 9898
 ```
 
+O card **Logs** permite escolher a fonte (lista fixa — o painel nunca aceita caminho arbitrário), a quantidade de linhas (200–2000) e atualização automática a cada 5 s:
+
+| Fonte (`/api/logs?source=`) | Arquivo |
+|---|---|
+| `agent` (padrão) | `{agent.home}\logs\agent.log` |
+| `wildfly` | `{driver.wildfly.home}\standalone\log\server.log` |
+| `wildfly-service-out` | `{logpath}\WildFlyService.out.log` (stdout do wrapper WinSW) |
+| `wildfly-service-err` | `{logpath}\WildFlyService.err.log` (stderr do wrapper WinSW) |
+
+`{logpath}` é lido do `<logpath>` do `WildFlyService.xml` (procurado no diretório de trabalho do serviço — `install --work-dir` —, na pasta do `.exe` e em `agent.home`); sem o XML, usa `{agent.home}\logs`. Os logs do wrapper capturam a saída de console (cmd/`standalone.bat`/java), gravada na codepage nativa do Windows: o painel decodifica como UTF-8 e, se o conteúdo não for UTF-8 válido, usa a codepage nativa (`native.encoding`). Com **Auto** ligado, o painel só rola para o fim se o usuário já estiver no fim do log.
+
 ### `self-update`
 Baixa uma nova versão do `wonderagent.exe`, valida SHA-256 (opcional) e agenda a troca do binário com backup e rollback automático em caso de falha ao reiniciar o serviço.
 ```
