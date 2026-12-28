@@ -137,6 +137,10 @@ Assistente de configuração inicial que gera `application.yaml` e `.env` (sem v
 ```
 Segredos podem ser informados via variáveis de ambiente (`INIT_JWT_TOKEN`, `INIT_REPO_PASSWORD`, `INIT_DB_PASSWORD`) para não aparecerem na linha de comando.
 
+`--acl-principal <conta>` (repetível) concede Controle Total na pasta, no `.env` e no `.ui-token` além de
+SYSTEM/Administradores e grava a lista em `agent.acl.principals`. Omitido, mantém a lista atual; contas
+que saem da lista perdem as ACEs explícitas (ex: volta para LocalSystem).
+
 ### `install`
 Registra `wonderagent.exe` (e opcionalmente o WildFly) como serviço Windows via **WinSW** (gera `WonderAgentService.xml` / `WildFlyService.xml` com rotação de logs e restart automático). Deve ser executado como Administrador.
 ```
@@ -153,6 +157,34 @@ Registra `wonderagent.exe` (e opcionalmente o WildFly) como serviço Windows via
 | `--wildfly-home` | `{work-dir}\wildfly` | Diretório raiz do WildFly |
 | `--wildfly-service-name` | `WildFly` | Nome do serviço Windows do WildFly |
 | `--start` | `false` | Inicia o serviço após instalar |
+| `--service-account` | (mantém a atual) | Conta de logon: `LocalSystem` ou `DOMINIO\usuario` / `.\usuario` |
+| `--service-password` | — | Senha da conta (prefira a variável `INSTALL_SERVICE_PASSWORD`) |
+
+**Conta do serviço (certificado A3).** Certificados A3 (PKCS#11) costumam só estar acessíveis ao usuário
+do desktop; nesse caso use `--service-account`. A conta vale para **os dois serviços** (WonderAgent e, com
+`--with-wildfly`, WildFly).
+
+Com um usuário específico, o `install`:
+
+- registra os serviços com `<serviceaccount>` do WinSW, que concede "Fazer logon como serviço"
+  (`allowservicelogon`). A senha só existe no `*Service.xml` durante o `install` e é removida em seguida
+  (o SCM guarda a credencial);
+- autoriza a conta a consultar/iniciar/parar os serviços (`sc sdset`, ACE `CCLCSWRPWPDTLOCRRC`), para que o
+  agente controle o WildFly e se auto-atualize sem precisar ser Administrador;
+- concede **Controle Total** à conta do serviço **e ao usuário que está executando o `install`**
+  (`USERDOMAIN\USERNAME`) na pasta do agente, no `--wildfly-home` (se estiver fora dela), no `.env` e no
+  `.ui-token`, e grava as contas em `agent.acl.principals` do `application.yaml`. As ACLs que o agente
+  reaplica em tempo de execução (self-update, `.ui-token`) usam essa lista.
+
+Sem `--service-account`, um serviço já registrado com usuário específico é preservado (só o XML é
+atualizado). O mesmo usuário sem senha também preserva o registro; senha nova, troca de conta ou
+`LocalSystem` explícito re-registram o serviço — o que reinicia o WildFly se estiver rodando.
+Trocar para um usuário sem informar a senha falha com "Senha obrigatória".
+
+```
+> set INSTALL_SERVICE_PASSWORD=********
+> wonderagent.exe install --with-wildfly --start --service-account EMPRESA\joao
+```
 
 Com `--with-wildfly`, o serviço do WildFly é registrado/atualizado **antes** do `WonderAgent`: como o agente
 executa o primeiro poll assim que inicia, o serviço do WildFly precisa já existir (e não estar sendo

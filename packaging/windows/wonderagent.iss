@@ -15,6 +15,10 @@ AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher={#AppPublisher}
 DefaultDirName={commonappdata}\{#AppName}
+; Sempre pergunta a pasta (inclusive em upgrades, pre-preenchida com a pasta anterior)
+DisableDirPage=no
+UsePreviousAppDir=yes
+DirExistsWarning=no
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 OutputDir=output
@@ -59,6 +63,16 @@ var
   RepoPage: TInputQueryWizardPage;
   DbPage: TInputQueryWizardPage;
   OptionsPage: TInputOptionWizardPage;
+  AccountPage: TInputOptionWizardPage;
+  AccountCredPage: TInputQueryWizardPage;
+  DefaultsLoadedFor: string;
+
+function LogonUser(lpszUsername, lpszDomain, lpszPassword: string; dwLogonType, dwLogonProvider: Integer;
+  var phToken: Integer): Integer;
+  external 'LogonUserW@advapi32.dll stdcall';
+
+function CloseHandle(hObject: Integer): Integer;
+  external 'CloseHandle@kernel32.dll stdcall';
 
 function SetEnvironmentVariableW(lpName: string; lpValue: string): Boolean;
   external 'SetEnvironmentVariableW@kernel32.dll stdcall';
@@ -170,12 +184,62 @@ begin
   end;
 end;
 
-procedure InitializeWizard;
+{ Carrega os valores padrao das paginas a partir do application.yaml da pasta escolhida
+  (GetPreviousData tem prioridade). Chamado na inicializacao e sempre que a pasta muda. }
+procedure LoadDefaultsFromDir(const AppDir: string);
 var
   DefaultYaml: string;
 begin
-  DefaultYaml := ExpandConstant('{commonappdata}\{#AppName}\application.yaml');
+  DefaultYaml := AddBackslash(AppDir) + 'application.yaml';
+  DefaultsLoadedFor := AppDir;
 
+  CentralPage.Values[0] := GetPreviousData('ClientId',
+    ReadExistingYamlPath(DefaultYaml, 'agent.client-id', 'CONFIGURE-ME'));
+  CentralPage.Values[1] := GetPreviousData('CentralUrl',
+    ReadExistingYamlPath(DefaultYaml, 'agent.central-url', 'https://deploy.wonder.com.br'));
+  CentralPage.Values[3] := GetPreviousData('PollInterval',
+    ReadExistingYamlPath(DefaultYaml, 'agent.poll-interval', 'PT300S'));
+
+  RepoPage.Values[0] := GetPreviousData('RepoUrl',
+    ReadExistingYamlPath(DefaultYaml, 'download.repository.url', 'http://192.168.0.86:8082'));
+  RepoPage.Values[1] := GetPreviousData('RepoUser',
+    ReadExistingYamlPath(DefaultYaml, 'download.repository.username', 'wnfe-deploy'));
+  RepoPage.Values[3] := GetPreviousData('ArtifactName',
+    ReadExistingYamlPath(DefaultYaml, 'driver.wildfly.artifact-name', 'wnfe.war'));
+
+  OptionsPage.Values[1] := StrToBoolDef(GetPreviousData('WithWildflyService',
+    ReadExistingYamlPath(DefaultYaml, 'driver.wildfly.service-mode', 'true')), True);
+  OptionsPage.Values[2] := StrToBoolDef(GetPreviousData('UiEnabled',
+    ReadExistingYamlPath(DefaultYaml, 'agent.ui.enabled', 'true')), True);
+  OptionsPage.Values[3] := StrToBoolDef(GetPreviousData('SelfUpdateEnabled',
+    ReadExistingYamlPath(DefaultYaml, 'agent.self-update.enabled', 'true')), True);
+  OnOptionsClickCheck(nil);
+end;
+
+{ Usuario que esta executando o instalador (DOMINIO\usuario) }
+function InstallingUserAccount: string;
+var
+  Domain: string;
+begin
+  Domain := GetEnv('USERDOMAIN');
+  if Domain = '' then Domain := '.';
+  Result := Domain + '\' + GetUserNameString;
+end;
+
+function IsUserAccountSelected: Boolean;
+begin
+  Result := OptionsPage.Values[0] and AccountPage.Values[1];
+end;
+
+function PreviousAccountMode: string;
+begin
+  Result := GetPreviousData('ServiceAccountMode', '');
+end;
+
+procedure InitializeWizard;
+var
+  InitialDir: string;
+begin
   // Pagina 1: Servidor Central
   CentralPage := CreateInputQueryPage(wpSelectDir,
     'Servidor Central Wonder',
@@ -185,13 +249,7 @@ begin
   CentralPage.Add('URL do Servidor Central:', False);
   CentralPage.Add('Token JWT do Agente:', True);
   CentralPage.Add('Intervalo de Poll (ISO-8601):', False);
-  CentralPage.Values[0] := GetPreviousData('ClientId',
-    ReadExistingYamlPath(DefaultYaml, 'agent.client-id', 'CONFIGURE-ME'));
-  CentralPage.Values[1] := GetPreviousData('CentralUrl',
-    ReadExistingYamlPath(DefaultYaml, 'agent.central-url', 'https://deploy.wonder.com.br'));
   CentralPage.Values[2] := '';
-  CentralPage.Values[3] := GetPreviousData('PollInterval',
-    ReadExistingYamlPath(DefaultYaml, 'agent.poll-interval', 'PT300S'));
 
   // Pagina 2: Repositorio e WildFly
   RepoPage := CreateInputQueryPage(CentralPage.ID,
@@ -202,13 +260,7 @@ begin
   RepoPage.Add('Usuario do Reposilite:', False);
   RepoPage.Add('Senha do Reposilite:', True);
   RepoPage.Add('Nome do WAR:', False);
-  RepoPage.Values[0] := GetPreviousData('RepoUrl',
-    ReadExistingYamlPath(DefaultYaml, 'download.repository.url', 'http://192.168.0.86:8082'));
-  RepoPage.Values[1] := GetPreviousData('RepoUser',
-    ReadExistingYamlPath(DefaultYaml, 'download.repository.username', 'wnfe-deploy'));
   RepoPage.Values[2] := '';
-  RepoPage.Values[3] := GetPreviousData('ArtifactName',
-    ReadExistingYamlPath(DefaultYaml, 'driver.wildfly.artifact-name', 'wnfe.war'));
 
   // Pagina 3: Banco Oracle (opcional)
   DbPage := CreateInputQueryPage(RepoPage.ID,
@@ -233,14 +285,51 @@ begin
   OptionsPage.Add('Habilitar painel web local em http://127.0.0.1:9898');
   OptionsPage.Add('Habilitar auto-update automatico do agente');
   OptionsPage.Values[0] := StrToBoolDef(GetPreviousData('InstallAgentService', 'true'), True);
-  OptionsPage.Values[1] := StrToBoolDef(GetPreviousData('WithWildflyService',
-    ReadExistingYamlPath(DefaultYaml, 'driver.wildfly.service-mode', 'true')), True);
-  OptionsPage.Values[2] := StrToBoolDef(GetPreviousData('UiEnabled',
-    ReadExistingYamlPath(DefaultYaml, 'agent.ui.enabled', 'true')), True);
-  OptionsPage.Values[3] := StrToBoolDef(GetPreviousData('SelfUpdateEnabled',
-    ReadExistingYamlPath(DefaultYaml, 'agent.self-update.enabled', 'true')), True);
   OptionsPage.CheckListBox.OnClickCheck := @OnOptionsClickCheck;
-  OnOptionsClickCheck(nil);
+
+  // Pagina 5: Conta de logon do servico
+  AccountPage := CreateInputOptionPage(OptionsPage.ID,
+    'Conta do Servico Windows',
+    'Escolha com qual usuario do Windows o servico deve ser executado.',
+    'Certificados A3 (token/cartao PKCS#11) costumam estar acessiveis apenas para o usuario que os usa no desktop. ' +
+    'Nesse caso, escolha um usuario especifico: os servicos WonderAgent e WildFly rodarao com ele, e ele recebe ' +
+    'Controle Total na pasta de instalacao (assim como o usuario que esta instalando) e permissao para iniciar/parar os servicos.',
+    True, False);
+  AccountPage.Add('Conta padrao de servicos do Windows (LocalSystem)');
+  AccountPage.Add('Usuario especifico (ex: usuario do desktop com o certificado A3)');
+  if PreviousAccountMode = 'user' then
+    AccountPage.SelectedValueIndex := 1
+  else
+    AccountPage.SelectedValueIndex := 0;
+
+  // Pagina 6: Credenciais do usuario especifico
+  AccountCredPage := CreateInputQueryPage(AccountPage.ID,
+    'Usuario do Servico',
+    'Informe a conta Windows que executara o servico.',
+    'Use DOMINIO\usuario ou .\usuario (conta local). Os dois servicos (WonderAgent e WildFly) usam esta conta; ' +
+    'o direito "Fazer logon como servico" e concedido automaticamente. ' +
+    'A senha nao e gravada em disco. Em atualizacoes com o mesmo usuario, deixe a senha em branco para manter a credencial atual ' +
+    '(informar a senha reaplica a conta e reinicia o servico).');
+  AccountCredPage.Add('Usuario:', False);
+  AccountCredPage.Add('Senha:', True);
+  AccountCredPage.Add('Confirmar senha:', True);
+  AccountCredPage.Values[0] := GetPreviousData('ServiceAccount', InstallingUserAccount);
+  AccountCredPage.Values[1] := '';
+  AccountCredPage.Values[2] := '';
+
+  InitialDir := WizardDirValue;
+  if InitialDir = '' then
+    InitialDir := ExpandConstant('{commonappdata}\{#AppName}');
+  LoadDefaultsFromDir(InitialDir);
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := False;
+  if PageID = AccountPage.ID then
+    Result := not OptionsPage.Values[0]
+  else if PageID = AccountCredPage.ID then
+    Result := not IsUserAccountSelected;
 end;
 
 procedure RegisterPreviousData(PreviousDataKey: Integer);
@@ -257,12 +346,163 @@ begin
   SetPreviousData(PreviousDataKey, 'WithWildflyService', BoolToStrLower(IsEffectiveWildflyService));
   SetPreviousData(PreviousDataKey, 'UiEnabled', BoolToStrLower(OptionsPage.Values[2]));
   SetPreviousData(PreviousDataKey, 'SelfUpdateEnabled', BoolToStrLower(OptionsPage.Values[3]));
+  if OptionsPage.Values[0] then
+  begin
+    if IsUserAccountSelected then
+    begin
+      SetPreviousData(PreviousDataKey, 'ServiceAccountMode', 'user');
+      SetPreviousData(PreviousDataKey, 'ServiceAccount', Trim(AccountCredPage.Values[0]));
+    end
+    else
+      SetPreviousData(PreviousDataKey, 'ServiceAccountMode', 'system');
+  end;
+end;
+
+{ Raiz de unidade (C:\) nunca e aceita: o instalador remove a heranca de ACL da pasta escolhida }
+function IsDriveRoot(const Dir: string): Boolean;
+begin
+  Result := Length(RemoveBackslashUnlessRoot(Dir)) <= 3;
+end;
+
+{ Aceita pasta inexistente, vazia ou que ja seja uma instalacao do WonderAgent }
+function IsDirSafeForInstall(const Dir: string): Boolean;
+var
+  FindRec: TFindRec;
+begin
+  Result := True;
+  if not DirExists(Dir) then Exit;
+  if FileExists(AddBackslash(Dir) + '{#AppExeName}') or FileExists(AddBackslash(Dir) + 'application.yaml') then Exit;
+  if FindFirst(AddBackslash(Dir) + '*', FindRec) then
+  begin
+    try
+      repeat
+        if (FindRec.Name <> '.') and (FindRec.Name <> '..') then
+        begin
+          Result := False;
+          Exit;
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+end;
+
+function SplitAccount(const Account: string; var Domain, User: string): Boolean;
+var
+  P: Integer;
+begin
+  Result := False;
+  P := Pos('\', Account);
+  if Pos('@', Account) > 0 then Exit;
+  if P > 0 then
+  begin
+    Domain := Trim(Copy(Account, 1, P - 1));
+    User := Trim(Copy(Account, P + 1, Length(Account)));
+  end
+  else
+  begin
+    Domain := '.';
+    User := Trim(Account);
+  end;
+  if Domain = '' then Domain := '.';
+  Result := (User <> '') and (Pos('\', User) = 0);
+end;
+
+{ Valida usuario/senha via LogonUser (logon de rede, sem criar sessao).
+  1385 = ERROR_LOGON_TYPE_NOT_GRANTED: credencial valida, apenas o tipo de logon e negado por politica. }
+function ValidateAccountCredentials(const Account, Password: string): Boolean;
+var
+  Domain, User: string;
+  Token, Err: Integer;
+begin
+  Result := False;
+  if not SplitAccount(Account, Domain, User) then
+  begin
+    MsgBox('Conta invalida. Use DOMINIO\usuario ou .\usuario.', mbError, MB_OK);
+    Exit;
+  end;
+  Token := 0;
+  if LogonUser(User, Domain, Password, 3 { LOGON32_LOGON_NETWORK }, 0, Token) <> 0 then
+  begin
+    CloseHandle(Token);
+    Result := True;
+    Exit;
+  end;
+  Err := DLLGetLastError;
+  if Err = 1385 then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if Err = 1326 then
+    MsgBox('Usuario ou senha invalidos para ' + Account + '.', mbError, MB_OK)
+  else
+    Result := MsgBox('Nao foi possivel validar a conta ' + Account + ' (erro ' + IntToStr(Err) + '). ' +
+      'Continuar mesmo assim?', mbConfirmation, MB_YESNO) = IDYES;
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  Dir, Account: string;
 begin
   Result := True;
-  if CurPageID = CentralPage.ID then
+  if CurPageID = wpSelectDir then
+  begin
+    Dir := RemoveBackslashUnlessRoot(WizardDirValue);
+    if IsDriveRoot(Dir) then
+    begin
+      MsgBox('Escolha uma pasta dedicada (ex: C:\WonderAgent), nao a raiz da unidade.', mbError, MB_OK);
+      Result := False;
+      Exit;
+    end;
+    if not IsDirSafeForInstall(Dir) then
+    begin
+      MsgBox('A pasta ' + Dir + ' ja contem outros arquivos. Escolha uma pasta vazia ou uma instalacao existente do WonderAgent ' +
+        '(as permissoes da pasta sao restritas a SYSTEM e Administradores).', mbError, MB_OK);
+      Result := False;
+      Exit;
+    end;
+    if (WizardForm.PrevAppDir <> '') and (CompareText(RemoveBackslashUnlessRoot(WizardForm.PrevAppDir), Dir) <> 0) then
+    begin
+      if MsgBox('Ja existe uma instalacao em ' + WizardForm.PrevAppDir + '. Instalar em outra pasta nao move a configuracao ' +
+        'nem o WildFly existentes, e os servicos passarao a apontar para a nova pasta. Continuar?',
+        mbConfirmation, MB_YESNO) <> IDYES then
+      begin
+        Result := False;
+        Exit;
+      end;
+    end;
+    if CompareText(DefaultsLoadedFor, Dir) <> 0 then
+      LoadDefaultsFromDir(Dir);
+  end
+  else if CurPageID = AccountCredPage.ID then
+  begin
+    Account := Trim(AccountCredPage.Values[0]);
+    if Account = '' then
+    begin
+      MsgBox('Informe o usuario do servico.', mbError, MB_OK);
+      Result := False;
+    end
+    else if AccountCredPage.Values[1] <> AccountCredPage.Values[2] then
+    begin
+      MsgBox('A senha e a confirmacao nao conferem.', mbError, MB_OK);
+      Result := False;
+    end
+    else if AccountCredPage.Values[1] = '' then
+    begin
+      // Sem senha so e possivel manter a mesma conta ja registrada em uma instalacao anterior
+      if not ((PreviousAccountMode = 'user') and
+              (CompareText(GetPreviousData('ServiceAccount', ''), Account) = 0)) then
+      begin
+        MsgBox('Informe a senha da conta ' + Account + '.', mbError, MB_OK);
+        Result := False;
+      end;
+    end
+    else
+      Result := ValidateAccountCredentials(Account, AccountCredPage.Values[1]);
+  end
+  else if CurPageID = CentralPage.ID then
   begin
     if Trim(CentralPage.Values[0]) = '' then
     begin
@@ -277,13 +517,42 @@ begin
   end;
 end;
 
+function IsUserAccountSelectedSafe: Boolean;
+begin
+  Result := (AccountPage <> nil) and IsUserAccountSelected;
+end;
+
+{ Contas com Controle Total alem de SYSTEM e Administradores: usuario que esta instalando e,
+  se escolhido, o usuario dos servicos. Retornadas separadas por quebra de linha. }
+function AclPrincipals: TArrayOfString;
+var
+  Installer, Svc: string;
+begin
+  Installer := InstallingUserAccount;
+  SetArrayLength(Result, 1);
+  Result[0] := Installer;
+  if IsUserAccountSelectedSafe then
+  begin
+    Svc := Trim(AccountCredPage.Values[0]);
+    if CompareText(Svc, Installer) <> 0 then
+    begin
+      SetArrayLength(Result, 2);
+      Result[1] := Svc;
+    end;
+  end;
+end;
+
 function RestrictDirAcl(const DirPath: string): Boolean;
 var
   IcaclsExe, Params: string;
-  ResultCode: Integer;
+  Principals: TArrayOfString;
+  ResultCode, I: Integer;
 begin
   IcaclsExe := ExpandConstant('{sys}\icacls.exe');
   Params := QuoteArg(DirPath) + ' /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"';
+  Principals := AclPrincipals;
+  for I := 0 to GetArrayLength(Principals) - 1 do
+    Params := Params + ' ' + QuoteArg(Principals[I] + ':(OI)(CI)F');
   Result := Exec(IcaclsExe, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
 end;
 
@@ -375,7 +644,8 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   ExePath, AppDir, InitParams, InstallParams: string;
   EffectiveWildflySvc: Boolean;
-  ResultCode: Integer;
+  Principals: TArrayOfString;
+  ResultCode, I: Integer;
 begin
   if CurStep = ssPostInstall then
   begin
@@ -399,6 +669,10 @@ begin
       ' --service-mode=' + BoolToStrLower(EffectiveWildflySvc) +
       ' --ui-enabled=' + BoolToStrLower(OptionsPage.Values[2]) +
       ' --self-update=' + BoolToStrLower(OptionsPage.Values[3]);
+
+    Principals := AclPrincipals;
+    for I := 0 to GetArrayLength(Principals) - 1 do
+      InitParams := InitParams + ' --acl-principal ' + QuoteArg(Principals[I]);
 
     if Trim(DbPage.Values[0]) <> '' then
     begin
@@ -428,11 +702,22 @@ begin
       if EffectiveWildflySvc then
         InstallParams := InstallParams + ' --with-wildfly';
 
+      // Conta de logon: senha so via variavel de ambiente (nunca na linha de comando)
+      if IsUserAccountSelected then
+      begin
+        InstallParams := InstallParams + ' --service-account ' + QuoteArg(Trim(AccountCredPage.Values[0]));
+        SetEnvironmentVariableW('INSTALL_SERVICE_PASSWORD', AccountCredPage.Values[1]);
+      end
+      else
+        InstallParams := InstallParams + ' --service-account LocalSystem';
+
       if not Exec(ExePath, InstallParams, AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
       begin
         MsgBox('Aviso: falha ao registrar/iniciar servico Windows (codigo ' + IntToStr(ResultCode) +
-          '). Execute "wonderagent.exe install --start" em um prompt Administrador.', mbError, MB_OK);
+          '). Verifique ' + AppDir + '\logs\agent.log e execute "wonderagent.exe install --start" em um prompt Administrador.',
+          mbError, MB_OK);
       end;
+      SetEnvironmentVariableW('INSTALL_SERVICE_PASSWORD', '');
     end;
   end;
 end;

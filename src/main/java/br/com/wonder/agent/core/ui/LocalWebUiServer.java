@@ -716,7 +716,7 @@ public class LocalWebUiServer {
                 <div class="card hidden" id="authCard">
                   <div class="label">Autenticação Local (Administrador)</div>
                   <p class="sub" style="margin:8px 0 12px;font-size:13px;">
-                    Informe o token administrativo gravado em <code>C:\\ProgramData\\WonderAgent\\.ui-token</code>
+                    Informe o token administrativo gravado em <code>.ui-token</code> na pasta de instalação do agente
                     (acessível apenas a Administradores) ou abra o painel executando
                     <code>wonderagent.exe ui --open</code> em um prompt elevado.
                   </p>

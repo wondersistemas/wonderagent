@@ -144,8 +144,22 @@ curl https://deploy.wonder.com.br/api/v1/agents/<clientId>/desired-state ^
 > eventvwr    # Windows Event Viewer → Application log
 ```
 
-Verificar se `wonderagent.exe` está em `C:\ProgramData\WonderAgent\` e se
+Verificar se `wonderagent.exe` está na pasta de instalação (padrão `C:\ProgramData\WonderAgent\`) e se
 `application.yaml` existe e tem `client-id` e `jwt-token` preenchidos.
+
+Serviço com usuário específico (`--service-account`):
+
+- **Erro 1069** (falha de logon): senha errada ou alterada. Rode o instalador de novo informando a senha
+  (ou `install --service-account <conta>` com `INSTALL_SERVICE_PASSWORD`).
+- **Erro 1385 / "logon como serviço"**: uma GPO de domínio pode remover o direito concedido pelo WinSW —
+  peça ao administrador do domínio para incluir a conta em "Fazer logon como serviço".
+- **Acesso negado a arquivos**: a conta precisa de acesso à pasta do agente, do WildFly e do JDK; o `install`
+  concede Controle Total na pasta do agente e no `--wildfly-home` (e grava a conta em `agent.acl.principals`).
+  Se o `jdk.home` estiver em outra pasta, conceda com `icacls <pasta> /grant "DOMINIO\usuario:(OI)(CI)F"`.
+- **Agente não consegue iniciar/parar o WildFly** (acesso negado no `sc`): o `install` dá à conta permissão
+  sobre os serviços via `sc sdset`; confira com `sc sdshow WildFly` (deve haver uma ACE com o SID da conta)
+  e rode o `install` de novo se faltar.
+- **Conta atual do serviço**: `(Get-CimInstance Win32_Service -Filter "Name='WildFly'").StartName`.
 
 ---
 

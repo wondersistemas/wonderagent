@@ -297,4 +297,58 @@ class AgentConfigInitializerTest {
         assertThat(source.getValue("WONDER_REPO_PASSWORD")).isEqualTo("p@ss!#w=rd:$x");
         assertThat(source.getValue("AGENT_JWT_TOKEN")).isEqualTo("#comeca-com-hash");
     }
+
+    @Test
+    void writeConfiguration_comAclPrincipals_concedeControleTotalPersisteERevogaRemovidos() throws Exception {
+        List<List<String>> acl = new ArrayList<>();
+        AgentConfigInitializer init = new AgentConfigInitializer(cmd -> { acl.add(cmd); return 0; }, true);
+        var params = new AgentConfigInitializer.InitParams(
+                tempDir, "cli-1", "https://central", "tok", "PT300S",
+                "http://repo", "user", "pass", "wnfe.war", "http://localhost/health",
+                null, true, "WildFly", null, null, null, true, 9898, true);
+
+        init.writeConfiguration(params, List.of("EMPRESA\\joao", "EMPRESA\\admin", "LocalSystem", "EMPRESA\\joao"));
+
+        assertThat(acl.get(0)).endsWith("EMPRESA\\joao:(OI)(CI)F", "EMPRESA\\admin:(OI)(CI)F");
+        assertThat(acl.get(acl.size() - 1)).endsWith("EMPRESA\\joao:F", "EMPRESA\\admin:F");
+        assertThat(AgentConfigInitializer.readAclPrincipals(
+                AgentConfigInitializer.loadYamlMapIfExists(tempDir.resolve("application.yaml"))))
+                .containsExactly("EMPRESA\\joao", "EMPRESA\\admin");
+
+        // Upgrade sem --acl-principal mantém a lista
+        acl.clear();
+        init.writeConfiguration(params, null);
+        assertThat(acl.get(0)).endsWith("EMPRESA\\joao:(OI)(CI)F", "EMPRESA\\admin:(OI)(CI)F");
+
+        // Volta para LocalSystem: só o admin permanece e joao é revogado
+        acl.clear();
+        init.writeConfiguration(params, List.of("EMPRESA\\admin"));
+        assertThat(acl).anyMatch(c -> c.contains("/remove:g") && c.contains("EMPRESA\\joao")
+                && c.get(1).equals(tempDir.toAbsolutePath().normalize().toString()));
+        assertThat(AgentConfigInitializer.readAclPrincipals(
+                AgentConfigInitializer.loadYamlMapIfExists(tempDir.resolve("application.yaml"))))
+                .containsExactly("EMPRESA\\admin");
+    }
+
+    @Test
+    void grantPrincipalsAccess_mesclaNoYamlEConcedeEmDiretoriosESegredos() throws Exception {
+        List<List<String>> acl = new ArrayList<>();
+        AgentConfigInitializer init = new AgentConfigInitializer(cmd -> { acl.add(cmd); return 0; }, true);
+        var params = new AgentConfigInitializer.InitParams(
+                tempDir, "cli-1", "https://central", "tok", "PT300S",
+                "http://repo", "user", "pass", "wnfe.war", "http://localhost/health",
+                null, true, "WildFly", null, null, null, true, 9898, true);
+        init.writeConfiguration(params, List.of("EMPRESA\\admin"));
+        Path wf = Files.createDirectories(tempDir.resolve("../wf-" + System.nanoTime()));
+        acl.clear();
+
+        init.grantPrincipalsAccess(tempDir, List.of(wf), List.of("EMPRESA\\joao", "EMPRESA\\admin"));
+
+        assertThat(acl).anyMatch(c -> c.get(1).equals(wf.toAbsolutePath().toString())
+                && c.contains("EMPRESA\\joao:(OI)(CI)F"));
+        assertThat(acl).anyMatch(c -> c.get(1).endsWith(".env") && c.contains("EMPRESA\\joao:F"));
+        assertThat(AgentConfigInitializer.readAclPrincipals(
+                AgentConfigInitializer.loadYamlMapIfExists(tempDir.resolve("application.yaml"))))
+                .containsExactly("EMPRESA\\admin", "EMPRESA\\joao");
+    }
 }

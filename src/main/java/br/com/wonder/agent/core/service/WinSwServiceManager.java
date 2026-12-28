@@ -63,8 +63,15 @@ public class WinSwServiceManager {
         ServiceState inspect(String serviceId, Path workingDir);
     }
 
+    /** Retorna o StartName (conta de logon) do serviço registrado no SCM, se disponível. */
+    @FunctionalInterface
+    public interface AccountInspector {
+        Optional<String> startName(String serviceId);
+    }
+
     private final CommandExecutor executor;
     private final ServiceInspector inspector;
+    private final AccountInspector accountInspector;
     private final long retryDelayMs;
 
     public WinSwServiceManager() {
@@ -74,7 +81,7 @@ public class WinSwServiceManager {
                 pb.directory(dir.toFile());
             }
             return pb.start().waitFor();
-        }, WinSwServiceManager::defaultInspectService, 1000L);
+        }, WinSwServiceManager::defaultInspectService, WinSwServiceManager::defaultInspectStartName, 1000L);
     }
 
     // Visível para testes unitários
@@ -84,9 +91,57 @@ public class WinSwServiceManager {
 
     // Visível para testes unitários com inspeção de estado e backoff
     WinSwServiceManager(CommandExecutor executor, ServiceInspector inspector, long retryDelayMs) {
+        this(executor, inspector, id -> Optional.empty(), retryDelayMs);
+    }
+
+    // Visível para testes unitários com inspeção de conta de logon
+    WinSwServiceManager(CommandExecutor executor, ServiceInspector inspector,
+                        AccountInspector accountInspector, long retryDelayMs) {
         this.executor = executor;
         this.inspector = inspector != null ? inspector : (id, dir) -> ServiceState.UNKNOWN;
+        this.accountInspector = accountInspector != null ? accountInspector : id -> Optional.empty();
         this.retryDelayMs = Math.max(0L, retryDelayMs);
+    }
+
+    /**
+     * Lê o StartName do serviço via CIM (independente do idioma do Windows, ao contrário do {@code sc qc}).
+     */
+    static Optional<String> defaultInspectStartName(String serviceId) {
+        if (!System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win")
+                || serviceId == null || !serviceId.matches("[A-Za-z0-9_.\\-]+")) {
+            return Optional.empty();
+        }
+        Process p = null;
+        try {
+            String ps = "$s = Get-CimInstance Win32_Service -Filter \"Name='" + serviceId + "'\" -ErrorAction SilentlyContinue; "
+                    + "if ($s) { [Console]::Out.Write($s.StartName) }";
+            p = new ProcessBuilder("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                    "-Command", ps)
+                    .redirectErrorStream(true)
+                    .start();
+            Process proc = p;
+            java.util.concurrent.CompletableFuture<byte[]> out =
+                    java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                        try (InputStream in = proc.getInputStream()) {
+                            return in.readAllBytes();
+                        } catch (IOException e) {
+                            return new byte[0];
+                        }
+                    });
+            if (!p.waitFor(20, TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                return Optional.empty();
+            }
+            String name = new String(out.get(2, TimeUnit.SECONDS), StandardCharsets.UTF_8).strip();
+            return (p.exitValue() == 0 && !name.isEmpty()) ? Optional.of(name) : Optional.empty();
+        } catch (InterruptedException e) {
+            if (p != null) p.destroyForcibly();
+            Thread.currentThread().interrupt();
+            return Optional.empty();
+        } catch (Exception e) {
+            if (p != null) p.destroyForcibly();
+            return Optional.empty();
+        }
     }
 
     public static ServiceState inspectWindowsService(String serviceId) {
@@ -180,13 +235,23 @@ public class WinSwServiceManager {
      */
     public void installAgentService(Path exePath, Path workDir, Path winswSource, boolean startAfterInstall)
             throws ServiceException {
+        installAgentService(exePath, workDir, winswSource, startAfterInstall, null);
+    }
+
+    /**
+     * @param account conta de logon desejada; {@code null} mantém a conta atual do serviço já registrado
+     *                (ou LocalSystem em instalações novas)
+     */
+    public void installAgentService(Path exePath, Path workDir, Path winswSource, boolean startAfterInstall,
+                                    ServiceAccount account) throws ServiceException {
         installOrUpdateService(
                 winswSource,
                 workDir,
                 AGENT_WRAPPER_NAME,
                 AGENT_SERVICE_ID,
                 renderAgentXml(exePath, workDir),
-                startAfterInstall
+                startAfterInstall,
+                account
         );
     }
 
@@ -206,6 +271,16 @@ public class WinSwServiceManager {
      */
     public void installWildflyService(Path wildflyHome, String serviceName, Path workDir,
                                       Path winswSource, boolean startAfterInstall) throws ServiceException {
+        installWildflyService(wildflyHome, serviceName, workDir, winswSource, startAfterInstall, null);
+    }
+
+    /**
+     * @param account conta de logon desejada; {@code null} mantém a conta atual. Uma troca de conta (ou nova senha)
+     *                exige re-registro no SCM e, portanto, reinicia o WildFly se ele estiver em execução.
+     */
+    public void installWildflyService(Path wildflyHome, String serviceName, Path workDir,
+                                      Path winswSource, boolean startAfterInstall,
+                                      ServiceAccount account) throws ServiceException {
         String effectiveName = (serviceName != null && !serviceName.isBlank()) ? serviceName : "WildFly";
         try {
             Files.createDirectories(workDir);
@@ -218,9 +293,12 @@ public class WinSwServiceManager {
             Path existingWrapper = workDir.resolve(WILDFLY_WRAPPER_NAME + ".exe").toAbsolutePath().normalize();
             ServiceState currentState = inspector.inspect(effectiveName, workDir);
 
-            if (currentState.isRunningOrStarting() && Files.isRegularFile(existingWrapper)) {
+            boolean accountChange = account != null
+                    && (account.hasPassword() || !accountMatches(account, accountInspector.startName(effectiveName)));
+            if (currentState.isRunningOrStarting() && Files.isRegularFile(existingWrapper) && !accountChange) {
                 Path xmlFile = workDir.resolve(WILDFLY_WRAPPER_NAME + ".xml");
-                Files.writeString(xmlFile, xmlContent);
+                Files.writeString(xmlFile, withServiceAccount(xmlContent, account, false));
+                grantServiceControl(effectiveName, account, workDir);
                 log.info("Serviço {} já está registrado e ativo ({}) — preservando processo sem interrupção (XML e launcher atualizados)",
                         effectiveName, currentState);
                 return;
@@ -233,7 +311,8 @@ public class WinSwServiceManager {
                     WILDFLY_WRAPPER_NAME,
                     effectiveName,
                     xmlContent,
-                    shouldStart
+                    shouldStart,
+                    account
             );
         } catch (ServiceException e) {
             throw e;
@@ -250,14 +329,39 @@ public class WinSwServiceManager {
      *     faz polling com backoff até o SCM liberar o registro.
      */
     private void installOrUpdateService(Path winswSource, Path workDir, String wrapperName,
-                                        String serviceId, String xmlContent, boolean startAfterInstall)
+                                        String serviceId, String xmlContent, boolean startAfterInstall,
+                                        ServiceAccount account)
             throws ServiceException {
+        Path xmlFile = workDir.resolve(wrapperName + ".xml");
+        boolean passwordWritten = false;
         try {
             Files.createDirectories(workDir);
             Files.createDirectories(workDir.resolve("logs"));
 
             Path existingWrapper = workDir.resolve(wrapperName + ".exe").toAbsolutePath().normalize();
-            if (Files.exists(existingWrapper)) {
+            boolean wrapperExists = Files.exists(existingWrapper);
+            Optional<String> currentAccount = wrapperExists ? accountInspector.startName(serviceId) : Optional.empty();
+
+            if (wrapperExists && shouldKeepRegistration(account, currentAccount)) {
+                // Conta de usuário já registrada no SCM e nenhuma senha nova: re-registrar perderia a credencial.
+                // Atualiza só o XML (lido pelo WinSW a cada start) e preserva o registro.
+                Files.writeString(xmlFile, withServiceAccount(xmlContent, account, false));
+                log.info("Serviço {} mantido com a conta atual ({}) — descritor WinSW atualizado sem re-registro",
+                        serviceId, currentAccount.orElse("desconhecida"));
+                grantServiceControl(serviceId, account, workDir);
+                if (startAfterInstall && !inspector.inspect(serviceId, workDir).isRunningOrStarting()) {
+                    runOrThrow(List.of(existingWrapper.toString(), "start"), workDir,
+                            "Serviço " + serviceId + " atualizado, mas falhou ao iniciar");
+                }
+                return;
+            }
+            if (account != null && !account.isLocalSystem() && !account.hasPassword()) {
+                throw new ServiceException("Senha obrigatória para registrar o serviço " + serviceId
+                        + " com a conta " + account.qualifiedName()
+                        + " (informe --service-password ou a variável INSTALL_SERVICE_PASSWORD).", null);
+            }
+
+            if (wrapperExists) {
                 log.info("Wrapper existente detectado em {} — parando/removendo registro anterior para upgrade idempotente",
                         existingWrapper);
                 runBestEffort(List.of(existingWrapper.toString(), "stop"), workDir);
@@ -267,9 +371,12 @@ public class WinSwServiceManager {
             }
 
             Path wrapperExe = prepareWrapperBinary(winswSource, workDir, wrapperName);
-            Path xmlFile = workDir.resolve(wrapperName + ".xml");
-            Files.writeString(xmlFile, xmlContent);
-            log.info("Descritor WinSW gravado em {}", xmlFile);
+            // A senha só existe no XML durante o `install` (o WinSW a repassa ao SCM e concede
+            // SeServiceLogonRight via allowservicelogon); o bloco finally regrava o XML sem ela.
+            passwordWritten = account != null && account.hasPassword();
+            Files.writeString(xmlFile, withServiceAccount(xmlContent, account, true));
+            log.info("Descritor WinSW gravado em {} (conta: {})", xmlFile,
+                    account != null ? account.qualifiedName() : "LocalSystem");
 
             int rc = executor.execute(List.of(wrapperExe.toString(), "install"), workDir);
             if (rc != 0) {
@@ -305,15 +412,122 @@ public class WinSwServiceManager {
                 }
             }
 
+            if (passwordWritten) {
+                Files.writeString(xmlFile, withServiceAccount(xmlContent, account, false));
+                passwordWritten = false;
+            }
+            // O re-registro recria o descritor de segurança do serviço: reaplica o controle pela conta
+            grantServiceControl(serviceId, account, workDir);
+
             if (startAfterInstall) {
+                String hint = (account != null && !account.isLocalSystem())
+                        ? " (verifique a senha da conta " + account.qualifiedName()
+                          + " e o direito 'Fazer logon como serviço' — erro 1069 indica falha de logon)"
+                        : "";
                 runOrThrow(List.of(wrapperExe.toString(), "start"), workDir,
-                        "Serviço " + serviceId + " instalado, mas falhou ao iniciar");
+                        "Serviço " + serviceId + " instalado, mas falhou ao iniciar" + hint);
             }
         } catch (ServiceException e) {
             throw e;
         } catch (Exception e) {
             throw new ServiceException("Erro ao instalar serviço " + serviceId + ": " + e.getMessage(), e);
+        } finally {
+            if (passwordWritten) {
+                try {
+                    Files.writeString(xmlFile, withServiceAccount(xmlContent, account, false));
+                } catch (IOException e) {
+                    log.warn("Não foi possível remover a senha do descritor {}: {}", xmlFile, e.getMessage());
+                }
+            }
         }
+    }
+
+    /**
+     * Permite que a conta de serviço (usuário específico) consulte, inicie e pare o serviço sem ser
+     * Administradora — necessário porque o agente, rodando com essa conta, controla o WildFly
+     * ({@code sc start/stop}) e o próprio serviço no self-update. Acrescenta a ACE
+     * {@code (A;;CCLCSWRPWPDTLOCRRC;;;<SID>)} ao DACL via {@code sc sdset} (idempotente). Falha só gera aviso:
+     * contas Administradoras já têm esses direitos.
+     */
+    void grantServiceControl(String serviceId, ServiceAccount account, Path workDir) {
+        if (account == null || account.isLocalSystem()) {
+            return;
+        }
+        String acct = account.qualifiedName().replace("'", "''");
+        String svc = serviceId.replace("'", "''");
+        String script = "$ErrorActionPreference = 'Stop'; "
+                + "$a = '" + acct + "'; "
+                + "if ($a.StartsWith('.\\')) { $a = $env:COMPUTERNAME + $a.Substring(1) }; "
+                + "$sid = (New-Object System.Security.Principal.NTAccount($a)).Translate([System.Security.Principal.SecurityIdentifier]).Value; "
+                + "$sd = ((& sc.exe sdshow '" + svc + "') -join '').Trim(); "
+                + "if (-not $sd.StartsWith('D:')) { exit 2 }; "
+                + "if ($sd.Contains(';;;' + $sid + ')')) { exit 0 }; "
+                + "$ace = '(A;;CCLCSWRPWPDTLOCRRC;;;' + $sid + ')'; "
+                + "$i = $sd.IndexOf('S:'); "
+                + "if ($i -ge 0) { $sd = $sd.Substring(0, $i) + $ace + $sd.Substring($i) } else { $sd = $sd + $ace }; "
+                + "& sc.exe sdset '" + svc + "' $sd | Out-Null; "
+                + "exit $LASTEXITCODE";
+        try {
+            int rc = executor.execute(List.of("powershell.exe", "-NoProfile", "-NonInteractive",
+                    "-ExecutionPolicy", "Bypass", "-Command", script), workDir);
+            if (rc != 0) {
+                log.warn("Não foi possível conceder a {} o controle do serviço {} (código {}) — "
+                        + "sem ser Administradora, a conta não conseguirá iniciar/parar o serviço", account.qualifiedName(), serviceId, rc);
+            } else {
+                log.info("Conta {} autorizada a consultar/iniciar/parar o serviço {}", account.qualifiedName(), serviceId);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            log.warn("Falha ao ajustar permissões do serviço {}: {}", serviceId, e.getMessage());
+        }
+    }
+
+    /**
+     * Decide se um serviço já registrado deve ser preservado (sem uninstall/install) para não perder a credencial:
+     *   - conta não informada e serviço roda com usuário específico → mantém;
+     *   - mesmo usuário informado sem senha → mantém;
+     *   - LocalSystem explícito, senha nova ou conta diferente → re-registra.
+     */
+    static boolean shouldKeepRegistration(ServiceAccount desired, Optional<String> currentStartName) {
+        if (desired == null) {
+            return currentStartName.map(c -> !ServiceAccount.isLocalSystemName(c)).orElse(false);
+        }
+        if (desired.isLocalSystem() || desired.hasPassword()) {
+            return false;
+        }
+        return accountMatches(desired, currentStartName);
+    }
+
+    /** Conta desconhecida (CIM indisponível) é tratada como compatível para não interromper o serviço. */
+    static boolean accountMatches(ServiceAccount desired, Optional<String> currentStartName) {
+        return currentStartName
+                .map(c -> desired.matchesStartName(c, System.getenv("COMPUTERNAME")))
+                .orElse(true);
+    }
+
+    /**
+     * Insere o bloco {@code <serviceaccount>} (formato WinSW v2: domain/user/password/allowservicelogon)
+     * antes de {@code </service>}. Sem conta ou com LocalSystem, retorna o XML inalterado.
+     */
+    static String withServiceAccount(String xml, ServiceAccount account, boolean includePassword) {
+        if (account == null || account.isLocalSystem()) {
+            return xml;
+        }
+        StringBuilder block = new StringBuilder()
+                .append("  <serviceaccount>\n")
+                .append("    <domain>").append(xmlEscape(account.domain())).append("</domain>\n")
+                .append("    <user>").append(xmlEscape(account.user())).append("</user>\n");
+        if (includePassword && account.hasPassword()) {
+            block.append("    <password>").append(xmlEscape(account.password())).append("</password>\n");
+        }
+        block.append("    <allowservicelogon>true</allowservicelogon>\n")
+                .append("  </serviceaccount>\n");
+        int idx = xml.lastIndexOf("</service>");
+        if (idx < 0) {
+            return xml;
+        }
+        return xml.substring(0, idx) + block + xml.substring(idx);
     }
 
     private void waitUntilNotRunning(String serviceId, Path workDir) {

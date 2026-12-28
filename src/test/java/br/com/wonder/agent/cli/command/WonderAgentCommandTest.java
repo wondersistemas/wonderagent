@@ -3,6 +3,7 @@ package br.com.wonder.agent.cli.command;
 import br.com.wonder.agent.core.config.AgentConfigInitializer;
 import br.com.wonder.agent.core.poll.AgentOrchestrator;
 import br.com.wonder.agent.core.provision.WildflyProvisioner;
+import br.com.wonder.agent.core.service.ServiceAccount;
 import br.com.wonder.agent.core.service.WinSwServiceManager;
 import br.com.wonder.agent.core.update.AgentSelfUpdater;
 import br.com.wonder.agent.model.deploy.HealthStatus;
@@ -19,11 +20,13 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import picocli.CommandLine.ExitCode;
 
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doThrow;
@@ -104,7 +107,47 @@ class WonderAgentCommandTest {
     @Nested
     class InstallCommandTest {
         @Mock WinSwServiceManager serviceManager;
+        @Mock AgentConfigInitializer configInitializer;
         @InjectMocks WonderAgentCommand.InstallCommand command;
+
+        @Test
+        void call_comContaDeUsuarioEWithWildfly_aplicaContaAosDoisServicosEConcedeAcl() throws Exception {
+            Path fakeWinsw = Path.of("/tmp/winsw.exe");
+            when(serviceManager.resolveWinswBinary(any(), any())).thenReturn(Optional.of(fakeWinsw));
+            command.workDir = System.getProperty("java.io.tmpdir") + "/wa-install-test";
+            command.wildflyHome = command.workDir + "/wildfly";
+            command.withWildfly = true;
+            command.serviceAccount = "EMPRESA\\joao";
+            command.servicePassword = "pw";
+
+            assertThat(command.call()).isEqualTo(ExitCode.OK);
+
+            ServiceAccount expected = new ServiceAccount("EMPRESA", "joao", "pw");
+            verify(serviceManager).installWildflyService(any(), any(), any(), eq(fakeWinsw), eq(false), eq(expected));
+            verify(serviceManager).installAgentService(any(), any(), eq(fakeWinsw), eq(false), eq(expected));
+            verify(configInitializer).grantPrincipalsAccess(any(), eq(List.of()),
+                    argThat(l -> l.get(0).equals("EMPRESA\\joao")));
+        }
+
+        @Test
+        void call_comContaDeUsuarioSemWildflyService_aplicaContaAoAgente() throws Exception {
+            Path fakeWinsw = Path.of("/tmp/winsw.exe");
+            when(serviceManager.resolveWinswBinary(any(), any())).thenReturn(Optional.of(fakeWinsw));
+            command.workDir = System.getProperty("java.io.tmpdir") + "/wa-install-test";
+            command.serviceAccount = ".\\maria";
+
+            assertThat(command.call()).isEqualTo(ExitCode.OK);
+
+            verify(serviceManager).installAgentService(any(), any(), eq(fakeWinsw), eq(false),
+                    eq(new ServiceAccount(".", "maria", null)));
+            verify(configInitializer).grantPrincipalsAccess(any(), any(), argThat(l -> l.contains(".\\maria")));
+        }
+
+        @Test
+        void call_comContaUpn_retornaUsage() {
+            command.serviceAccount = "joao@empresa.local";
+            assertThat(command.call()).isEqualTo(ExitCode.USAGE);
+        }
 
         @Test
         void call_comWinswAusente_retornaExitCodeNaoZero() {
@@ -117,7 +160,7 @@ class WonderAgentCommandTest {
             Path fakeWinsw = Path.of("/tmp/winsw.exe");
             when(serviceManager.resolveWinswBinary(any(), any())).thenReturn(Optional.of(fakeWinsw));
             doThrow(new WinSwServiceManager.ServiceException("acesso negado", null))
-                    .when(serviceManager).installAgentService(any(), any(), eq(fakeWinsw), eq(false));
+                    .when(serviceManager).installAgentService(any(), any(), eq(fakeWinsw), eq(false), isNull());
 
             assertThat(command.call()).isEqualTo(ExitCode.SOFTWARE);
         }
@@ -133,8 +176,8 @@ class WonderAgentCommandTest {
 
             // O agente inicia o primeiro poll imediatamente: o serviço WildFly precisa já estar registrado
             InOrder order = inOrder(serviceManager);
-            order.verify(serviceManager).installWildflyService(any(), eq("WildFly"), any(), eq(fakeWinsw), eq(false));
-            order.verify(serviceManager).installAgentService(any(), any(), eq(fakeWinsw), eq(true));
+            order.verify(serviceManager).installWildflyService(any(), eq("WildFly"), any(), eq(fakeWinsw), eq(false), isNull());
+            order.verify(serviceManager).installAgentService(any(), any(), eq(fakeWinsw), eq(true), isNull());
         }
 
         @Test
@@ -142,13 +185,13 @@ class WonderAgentCommandTest {
             Path fakeWinsw = Path.of("/tmp/winsw.exe");
             when(serviceManager.resolveWinswBinary(any(), any())).thenReturn(Optional.of(fakeWinsw));
             doThrow(new WinSwServiceManager.ServiceException("1072", null))
-                    .when(serviceManager).installWildflyService(any(), any(), any(), any(), eq(false));
+                    .when(serviceManager).installWildflyService(any(), any(), any(), any(), eq(false), isNull());
             command.withWildfly = true;
             command.startAfterInstall = true;
 
             assertThat(command.call()).isEqualTo(ExitCode.SOFTWARE);
 
-            verify(serviceManager, never()).installAgentService(any(), any(), any(), eq(true));
+            verify(serviceManager, never()).installAgentService(any(), any(), any(), eq(true), any());
         }
     }
 
@@ -183,20 +226,20 @@ class WonderAgentCommandTest {
             command.nonInteractive = true;
             command.targetDir = tempDir.toString();
             command.clientId = "cli-01";
-            when(initializer.writeConfiguration(any()))
+            when(initializer.writeConfiguration(any(), any()))
                     .thenReturn(new AgentConfigInitializer.InitResult(
                             tempDir.resolve("application.yaml"), tempDir.resolve(".env")));
 
             assertThat(command.call()).isEqualTo(ExitCode.OK);
 
-            verify(initializer).writeConfiguration(any());
+            verify(initializer).writeConfiguration(any(), any());
         }
 
         @Test
         void call_quandoGravacaoFalha_retornaExitCodeNaoZero(@TempDir Path tempDir) throws Exception {
             command.nonInteractive = true;
             command.targetDir = tempDir.toString();
-            when(initializer.writeConfiguration(any())).thenThrow(new java.io.IOException("disco cheio"));
+            when(initializer.writeConfiguration(any(), any())).thenThrow(new java.io.IOException("disco cheio"));
 
             assertThat(command.call()).isEqualTo(ExitCode.SOFTWARE);
         }

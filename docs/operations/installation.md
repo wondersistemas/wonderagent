@@ -21,10 +21,21 @@
 ## Opção recomendada — Instalador Windows (Inno Setup + WinSW)
 
 Execute `WonderAgent-Setup-<versao>.exe` como Administrador. O assistente gráfico:
-1. Coleta `clientId`, URL do servidor central, token JWT, credenciais do Reposilite e (opcionalmente) Oracle.
-2. Executa `wonderagent.exe init --non-interactive` gravando `application.yaml` e `.env` sem expor senhas na linha de comando.
-3. Registra o serviço Windows `WonderAgent` (e opcionalmente `WildFly`) via **WinSW** (com rotação de logs e restart automático).
-4. Habilita o painel web local em `http://127.0.0.1:9898` e cria atalhos no Menu Iniciar.
+1. Pergunta a **pasta de instalação** (padrão `C:\ProgramData\WonderAgent`; em upgrades, vem a pasta anterior).
+   Só aceita pasta nova, vazia ou que já seja uma instalação do WonderAgent — a herança de ACL da pasta é
+   removida (acesso só para SYSTEM, Administradores, o usuário que está instalando e o usuário do serviço),
+   então a raiz da unidade ou uma pasta com outros arquivos é recusada.
+2. Coleta `clientId`, URL do servidor central, token JWT, credenciais do Reposilite e (opcionalmente) Oracle.
+3. Pergunta a **conta do serviço**: conta padrão de serviços (`LocalSystem`) ou um **usuário específico**
+   (necessário quando o certificado A3 só está acessível para o usuário do desktop). Usuário e senha são
+   validados na hora (`LogonUser`); em upgrades com o mesmo usuário, deixe a senha em branco para manter a
+   credencial. A conta é aplicada aos **dois serviços** (WonderAgent e WildFly), recebe permissão para
+   iniciar/parar os serviços e Controle Total na pasta (detalhes em [`install`](../api/agent-cli.md#install)).
+4. Executa `wonderagent.exe init --non-interactive` gravando `application.yaml` e `.env` sem expor senhas na linha
+   de comando; o usuário que está instalando e o usuário do serviço vão em `--acl-principal` (Controle Total
+   na pasta, no `.env` e no `.ui-token`, persistidos em `agent.acl.principals`).
+5. Registra o serviço Windows `WonderAgent` (e opcionalmente `WildFly`) via **WinSW** (com rotação de logs e restart automático), com a conta escolhida (`install --service-account`, senha via variável de ambiente).
+6. Habilita o painel web local em `http://127.0.0.1:9898` e cria atalhos no Menu Iniciar.
 
 Ver [../../packaging/windows/README.md](../../packaging/windows/README.md) para instruções de geração do instalador.
 

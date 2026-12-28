@@ -71,18 +71,26 @@ public class AgentConfigInitializer {
     private final AclCommandRunner aclRunner;
     private final boolean windowsOverride;
     private final boolean useWindowsOverride;
+    private final java.util.function.Supplier<List<String>> principalsSupplier;
 
     public AgentConfigInitializer() {
         this.aclRunner = AgentConfigInitializer::defaultRunAclCommand;
         this.useWindowsOverride = false;
         this.windowsOverride = false;
+        this.principalsSupplier = AgentConfigInitializer::configuredPrincipals;
     }
 
     // Visível para testes unitários
     AgentConfigInitializer(AclCommandRunner aclRunner, boolean simulateWindows) {
+        this(aclRunner, simulateWindows, List::of);
+    }
+
+    AgentConfigInitializer(AclCommandRunner aclRunner, boolean simulateWindows,
+                           java.util.function.Supplier<List<String>> principalsSupplier) {
         this.aclRunner = aclRunner;
         this.useWindowsOverride = true;
         this.windowsOverride = simulateWindows;
+        this.principalsSupplier = principalsSupplier;
     }
 
     public static AgentConfigInitializer forTesting(AclCommandRunner aclRunner, boolean simulateWindows) {
@@ -153,6 +161,15 @@ public class AgentConfigInitializer {
     public record InitResult(Path yamlPath, Path envPath) {}
 
     public InitResult writeConfiguration(InitParams params) throws IOException {
+        return writeConfiguration(params, null);
+    }
+
+    /**
+     * @param aclPrincipals contas que recebem Controle Total junto com SYSTEM e Administradores (usuário do
+     *                      serviço e usuário que está instalando). {@code null} mantém a lista atual de
+     *                      {@code agent.acl.principals}; contas removidas da lista perdem as ACEs explícitas.
+     */
+    public InitResult writeConfiguration(InitParams params, List<String> aclPrincipals) throws IOException {
         Path dir = params.targetDir().toAbsolutePath().normalize();
         Path logsDir = dir.resolve("logs");
         Path downloadsDir = dir.resolve("downloads");
@@ -160,18 +177,21 @@ public class AgentConfigInitializer {
         Files.createDirectories(logsDir);
         Files.createDirectories(downloadsDir);
 
+        Path yamlPath = dir.resolve("application.yaml");
+        Path envPath = dir.resolve(".env");
+        Map<String, Object> existingYaml = loadYamlMapIfExists(yamlPath);
+        List<String> previousPrincipals = readAclPrincipals(existingYaml);
+        List<String> principals = aclPrincipals != null ? sanitizePrincipals(aclPrincipals) : previousPrincipals;
+
         // Restringe a ACL do diretório raiz e subpastas ANTES de criar .env / binários,
         // eliminando a herança permissiva de C:\ProgramData (Users CreateFiles + CREATOR OWNER)
         // e evitando janela TOCTOU onde segredos recém-gravados pudessem ser lidos por Users.
-        restrictDirectoryPermissions(dir);
-        restrictDirectoryPermissions(logsDir);
-        restrictDirectoryPermissions(downloadsDir);
+        restrictDirectoryPermissions(dir, principals);
+        restrictDirectoryPermissions(logsDir, principals);
+        restrictDirectoryPermissions(downloadsDir, principals);
+        revokeRemovedPrincipals(dir, previousPrincipals, principals);
 
-        Path yamlPath = dir.resolve("application.yaml");
-        Path envPath = dir.resolve(".env");
-
-        Map<String, Object> existingYaml = loadYamlMapIfExists(yamlPath);
-        String renderedYaml = renderMergedApplicationYaml(params, dir, existingYaml);
+        String renderedYaml = renderMergedApplicationYaml(params, dir, withAclPrincipals(existingYaml, principals));
         Files.writeString(yamlPath, renderedYaml, StandardCharsets.UTF_8);
 
         // Resolve o service-name e service-mode efetivos (preservando os do YAML existente caso não informados) para o .env
@@ -186,7 +206,11 @@ public class AgentConfigInitializer {
                 true
         );
         writeEnvFile(envPath, buildEnvVars(params, effectiveServiceMode, effectiveServiceName));
-        restrictSecretFilePermissions(envPath);
+        restrictSecretFilePermissions(envPath, principals);
+        Path uiToken = dir.resolve(".ui-token");
+        if (Files.isRegularFile(uiToken)) {
+            restrictSecretFilePermissions(uiToken, principals);
+        }
 
         log.info("Configuração gravada com permissões restritas em {} e {}", yamlPath, envPath);
         return new InitResult(yamlPath, envPath);
@@ -652,15 +676,24 @@ public class AgentConfigInitializer {
      * ou modo 0700 em POSIX). Lança IOException se a aplicação da ACL falhar no Windows (fail-closed).
      */
     public void restrictDirectoryPermissions(Path directory) throws IOException {
+        restrictDirectoryPermissions(directory, principalsSupplier.get());
+    }
+
+    /** Como {@link #restrictDirectoryPermissions(Path)}, concedendo também Controle Total herdável às contas informadas. */
+    public void restrictDirectoryPermissions(Path directory, List<String> principals) throws IOException {
         if (isWindows()) {
-            runIcaclsOrThrow(List.of(
+            List<String> cmd = new ArrayList<>(List.of(
                     "icacls.exe",
                     directory.toAbsolutePath().toString(),
                     "/inheritance:r",
                     "/grant:r",
                     SID_SYSTEM_INHERIT,
                     SID_ADMINISTRATORS_INHERIT
-            ), directory);
+            ));
+            for (String p : sanitizePrincipals(principals)) {
+                cmd.add(p + ":(OI)(CI)F");
+            }
+            runIcaclsOrThrow(cmd, directory);
             return;
         }
         PosixFileAttributeView posix = Files.getFileAttributeView(directory, PosixFileAttributeView.class);
@@ -675,21 +708,144 @@ public class AgentConfigInitializer {
      *   - Em sistemas POSIX (Linux/macOS): aplica modo 0600 (rw-------).
      */
     public void restrictSecretFilePermissions(Path secretFile) throws IOException {
+        restrictSecretFilePermissions(secretFile, principalsSupplier.get());
+    }
+
+    /** Como {@link #restrictSecretFilePermissions(Path)}, concedendo também Controle Total às contas informadas. */
+    public void restrictSecretFilePermissions(Path secretFile, List<String> principals) throws IOException {
         if (isWindows()) {
-            runIcaclsOrThrow(List.of(
+            List<String> cmd = new ArrayList<>(List.of(
                     "icacls.exe",
                     secretFile.toAbsolutePath().toString(),
                     "/inheritance:r",
                     "/grant:r",
                     SID_SYSTEM,
                     SID_ADMINISTRATORS
-            ), secretFile);
+            ));
+            for (String p : sanitizePrincipals(principals)) {
+                cmd.add(p + ":F");
+            }
+            runIcaclsOrThrow(cmd, secretFile);
             return;
         }
         PosixFileAttributeView posix = Files.getFileAttributeView(secretFile, PosixFileAttributeView.class);
         if (posix != null) {
             Files.setPosixFilePermissions(secretFile, PosixFilePermissions.fromString("rw-------"));
         }
+    }
+
+    /**
+     * Concede Controle Total às contas informadas sem remover as demais ACEs: herdável nos diretórios
+     * (raiz do agente, WildFly fora dela) e explícito nos arquivos com herança removida ({@code .env},
+     * {@code .ui-token}). Também grava as contas em {@code agent.acl.principals} do application.yaml do agente,
+     * para que as ACLs reaplicadas em tempo de execução (self-update, .ui-token) as preservem. No-op fora do Windows.
+     */
+    public void grantPrincipalsAccess(Path agentDir, List<Path> extraDirs, List<String> principals) throws IOException {
+        List<String> accounts = sanitizePrincipals(principals);
+        if (accounts.isEmpty()) {
+            return;
+        }
+        Path dir = agentDir.toAbsolutePath().normalize();
+        Path yaml = dir.resolve("application.yaml");
+        if (Files.isRegularFile(yaml)) {
+            Map<String, Object> root = loadYamlMapIfExists(yaml);
+            List<String> merged = new ArrayList<>(readAclPrincipals(root));
+            for (String a : accounts) {
+                if (merged.stream().noneMatch(m -> m.equalsIgnoreCase(a))) merged.add(a);
+            }
+            StringBuilder sb = new StringBuilder("# Gerado por wonderagent init\n");
+            dumpYamlMap(sb, withAclPrincipals(root, merged), 0, true);
+            Files.writeString(yaml, sb.toString(), StandardCharsets.UTF_8);
+        }
+        if (!isWindows()) {
+            return;
+        }
+        List<Path> dirs = new ArrayList<>();
+        dirs.add(dir);
+        if (extraDirs != null) dirs.addAll(extraDirs);
+        for (Path d : dirs) {
+            if (!Files.isDirectory(d)) continue;
+            List<String> cmd = new ArrayList<>(List.of("icacls.exe", d.toAbsolutePath().toString(), "/grant"));
+            accounts.forEach(a -> cmd.add(a + ":(OI)(CI)F"));
+            runIcaclsOrThrow(cmd, d);
+        }
+        for (String secret : List.of(".env", ".ui-token")) {
+            Path f = dir.resolve(secret);
+            if (!Files.isRegularFile(f)) continue;
+            List<String> cmd = new ArrayList<>(List.of("icacls.exe", f.toAbsolutePath().toString(), "/grant"));
+            accounts.forEach(a -> cmd.add(a + ":F"));
+            runIcaclsOrThrow(cmd, f);
+        }
+    }
+
+    /** Remove as ACEs explícitas de contas que saíram de {@code agent.acl.principals} (ex: volta para LocalSystem). */
+    private void revokeRemovedPrincipals(Path dir, List<String> previous, List<String> current) throws IOException {
+        if (!isWindows()) return;
+        for (String old : previous) {
+            if (current.stream().anyMatch(c -> c.equalsIgnoreCase(old))) continue;
+            for (Path target : List.of(dir, dir.resolve(".env"), dir.resolve(".ui-token"))) {
+                if (!Files.exists(target)) continue;
+                runIcaclsOrThrow(List.of("icacls.exe", target.toAbsolutePath().toString(), "/remove:g", old), target);
+            }
+            log.info("Permissões explícitas de {} removidas de {}", old, dir);
+        }
+    }
+
+    /** Contas extras de ACL configuradas no application.yaml de {@code agent.home} (vazio se indisponível). */
+    private static List<String> configuredPrincipals() {
+        try {
+            Optional<String> home = org.eclipse.microprofile.config.ConfigProvider.getConfig()
+                    .getOptionalValue("agent.home", String.class);
+            if (home.isEmpty() || home.get().isBlank()) return List.of();
+            return readAclPrincipals(loadYamlMapIfExists(Path.of(home.get()).resolve("application.yaml")));
+        } catch (Exception e) {
+            return List.of();
+        }
+    }
+
+    static List<String> readAclPrincipals(Map<String, Object> root) {
+        Object raw = getNestedObject(root, "agent", "acl", "principals");
+        if (raw instanceof List<?> list) {
+            return sanitizePrincipals(list.stream().map(o -> o == null ? null : String.valueOf(o)).toList());
+        }
+        if (raw instanceof String str) {
+            return sanitizePrincipals(List.of(str.split(",")));
+        }
+        return List.of();
+    }
+
+    private static Map<String, Object> withAclPrincipals(Map<String, Object> root, List<String> principals) {
+        Map<String, Object> copy = deepCopyMap(root);
+        Map<String, Object> agent = ensureSection(copy, "agent");
+        if (principals.isEmpty()) {
+            Object acl = agent.get("acl");
+            if (acl instanceof Map<?, ?> aclMap) {
+                aclMap.remove("principals");
+                if (aclMap.isEmpty()) agent.remove("acl");
+            }
+            return copy;
+        }
+        ensureSection(agent, "acl").put("principals", new ArrayList<Object>(principals));
+        return copy;
+    }
+
+    /**
+     * Normaliza contas para uso no icacls: remove vazias, duplicadas, LocalSystem/SYSTEM (já cobertos pelo SID)
+     * e valores com caracteres que alterariam a sintaxe {@code conta:permissão}.
+     */
+    static List<String> sanitizePrincipals(List<String> principals) {
+        List<String> out = new ArrayList<>();
+        if (principals == null) return out;
+        for (String raw : principals) {
+            if (raw == null) continue;
+            String p = sanitizeSingleLine(raw).strip();
+            if (p.isEmpty() || p.contains(":") || p.contains("\"") || p.contains("*")) continue;
+            String lower = p.toLowerCase(Locale.ROOT);
+            if (lower.equals("localsystem") || lower.equals("system") || lower.endsWith("\\system")
+                    || lower.endsWith("\\sistema") || lower.endsWith("$")) continue;
+            if (out.stream().noneMatch(o -> o.equalsIgnoreCase(p))) out.add(p);
+        }
+        return out;
     }
 
     private void runIcaclsOrThrow(List<String> cmd, Path target) throws IOException {

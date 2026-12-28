@@ -5,6 +5,7 @@ import br.com.wonder.agent.core.db.DatabaseVersionReader;
 import br.com.wonder.agent.core.poll.AgentOrchestrator;
 import br.com.wonder.agent.core.provision.JdkProvisioner;
 import br.com.wonder.agent.core.provision.WildflyProvisioner;
+import br.com.wonder.agent.core.service.ServiceAccount;
 import br.com.wonder.agent.core.service.WinSwServiceManager;
 import br.com.wonder.agent.core.ui.LocalWebUiServer;
 import br.com.wonder.agent.core.update.AgentSelfUpdater;
@@ -27,6 +28,8 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.ArrayList;
 import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
@@ -346,6 +349,11 @@ public class WonderAgentCommand implements Runnable {
         @Option(names = "--ui-port", description = "Porta do painel web local")
         Integer uiPort;
 
+        @Option(names = "--acl-principal",
+                description = "Conta com Controle Total na pasta do agente além de SYSTEM/Administradores "
+                        + "(repetível: usuário do serviço e usuário que está instalando). Omitida: mantém a lista atual.")
+        List<String> aclPrincipals;
+
         @Option(names = "--self-update", description = "Habilitar auto-update do agente (true/false)")
         Boolean selfUpdateEnabled;
 
@@ -445,7 +453,7 @@ public class WonderAgentCommand implements Runnable {
                         selfUpdateEnabled
                 );
 
-                var result = initializer.writeConfiguration(params);
+                var result = initializer.writeConfiguration(params, aclPrincipals);
                 System.out.println("Configuração criada com sucesso:");
                 System.out.println("  application.yaml: " + result.yamlPath());
                 System.out.println("  .env:             " + result.envPath());
@@ -481,6 +489,7 @@ public class WonderAgentCommand implements Runnable {
     static class InstallCommand implements Callable<Integer> {
 
         @Inject WinSwServiceManager serviceManager;
+        @Inject AgentConfigInitializer configInitializer;
 
         @Parameters(index = "0", description = "Caminho completo para o wonderagent.exe",
                     defaultValue = "C:\\ProgramData\\WonderAgent\\wonderagent.exe")
@@ -504,6 +513,17 @@ public class WonderAgentCommand implements Runnable {
         @Option(names = "--start", description = "Inicia o(s) serviço(s) imediatamente após a instalação")
         boolean startAfterInstall;
 
+        @Option(names = "--service-account",
+                description = "Conta de logon dos serviços WonderAgent e WildFly: LocalSystem (padrão de serviços) "
+                        + "ou DOMINIO\\usuario / .\\usuario (ex: usuário do desktop que acessa o certificado A3). "
+                        + "Omitida: mantém a conta atual dos serviços já registrados.")
+        String serviceAccount;
+
+        @Option(names = "--service-password",
+                description = "Senha da conta de serviço (prefira a variável INSTALL_SERVICE_PASSWORD). "
+                        + "Em atualizações, omita para manter a credencial já registrada.")
+        String servicePassword;
+
         @Override
         public Integer call() {
             try {
@@ -511,6 +531,21 @@ public class WonderAgentCommand implements Runnable {
                 Path dir = (workDir != null && !workDir.isBlank())
                         ? Path.of(workDir)
                         : (exe.getParent() != null ? exe.getParent() : Path.of("C:\\ProgramData\\WonderAgent"));
+
+                Optional<ServiceAccount> account;
+                try {
+                    account = ServiceAccount.parse(serviceAccount,
+                            (servicePassword != null && !servicePassword.isEmpty())
+                                    ? servicePassword : System.getenv("INSTALL_SERVICE_PASSWORD"));
+                } catch (IllegalArgumentException e) {
+                    System.err.println("ERRO: " + e.getMessage());
+                    return ExitCode.USAGE;
+                }
+                // A mesma conta vale para os dois serviços (o certificado A3 fica acessível ao WildFly tanto como
+                // serviço quanto como processo filho do agente)
+                ServiceAccount serviceAcct = account.orElse(null);
+                ServiceAccount userAccount = account.filter(a -> !a.isLocalSystem()).orElse(null);
+                List<Path> extraAclDirs = new ArrayList<>();
 
                 Optional<Path> winsw = serviceManager.resolveWinswBinary(winswPath, dir);
                 if (winsw.isEmpty()) {
@@ -530,13 +565,24 @@ public class WonderAgentCommand implements Runnable {
                             ? wildflyServiceName
                             : AgentConfigInitializer.readYamlValue(dir.resolve("application.yaml"), "driver", "wildfly", "service-name")
                                     .orElse(AgentConfigInitializer.DEFAULT_SERVICE_NAME);
-                    serviceManager.installWildflyService(wfHome, effectiveWfSvc, dir, winsw.get(), false);
+                    if (userAccount != null) {
+                        if (!wfHome.toAbsolutePath().normalize().startsWith(dir.toAbsolutePath().normalize())) {
+                            Files.createDirectories(wfHome);
+                            extraAclDirs.add(wfHome);
+                        }
+                        grantAccess(dir, extraAclDirs, userAccount);
+                    }
+                    serviceManager.installWildflyService(wfHome, effectiveWfSvc, dir, winsw.get(), false, serviceAcct);
                     System.out.println("Serviço " + effectiveWfSvc + " instalado/atualizado com sucesso via WinSW.");
                 }
 
                 log.info("Instalando serviço Windows WonderAgent via WinSW: exe={} winsw={}", exe, winsw.get());
-                serviceManager.installAgentService(exe, dir, winsw.get(), startAfterInstall);
+                if (userAccount != null && !withWildfly) {
+                    grantAccess(dir, extraAclDirs, userAccount);
+                }
+                serviceManager.installAgentService(exe, dir, winsw.get(), startAfterInstall, serviceAcct);
                 System.out.println("Serviço WonderAgent instalado com sucesso via WinSW.");
+                account.ifPresent(a -> System.out.println("Conta de logon dos serviços: " + a.qualifiedName()));
 
                 if (!startAfterInstall) {
                     System.out.println("Para iniciar: sc start WonderAgent");
@@ -548,6 +594,29 @@ public class WonderAgentCommand implements Runnable {
                 return ExitCode.SOFTWARE;
             }
         }
+
+        /** Controle Total para a conta do serviço e para o usuário que está instalando (além de SYSTEM/Administradores). */
+        private void grantAccess(Path directory, List<Path> extraDirs, ServiceAccount account) throws IOException {
+            Files.createDirectories(directory);
+            List<String> principals = new ArrayList<>();
+            principals.add(account.qualifiedName());
+            installingUser().ifPresent(principals::add);
+            configInitializer.grantPrincipalsAccess(directory, extraDirs, principals);
+            log.info("Controle Total concedido a {} em {} {}", principals, directory, extraDirs);
+        }
+    }
+
+    /**
+     * Usuário interativo que está executando o comando (DOMINIO/usuario a partir de USERDOMAIN/USERNAME);
+     * vazio quando executado como SYSTEM/conta de máquina.
+     */
+    static Optional<String> installingUser() {
+        String user = System.getenv("USERNAME");
+        String domain = System.getenv("USERDOMAIN");
+        if (user == null || user.isBlank() || user.endsWith("$") || "SYSTEM".equalsIgnoreCase(user)) {
+            return Optional.empty();
+        }
+        return Optional.of(((domain == null || domain.isBlank()) ? "." : domain) + "\\" + user);
     }
 
     @Unremovable
