@@ -229,6 +229,67 @@ begin
   end;
 end;
 
+{ JDBC thin no formato de service name, montado a partir de servidor/porta/servico da pagina do Oracle }
+function BuildOracleJdbcUrl: string;
+begin
+  Result := 'jdbc:oracle:thin:@//' + Trim(DbPage.Values[0]) + ':' + Trim(DbPage.Values[1]) +
+    '/' + Trim(DbPage.Values[2]);
+end;
+
+{ Separa jdbc:oracle:thin:@[//]host[:porta]/servico (formato antigo gravado como DbUrl).
+  Retorna False para formatos nao reconhecidos (ex: descritor TNS). }
+function ParseOracleJdbcUrl(Url: string; var Host, Port, Service: string): Boolean;
+var
+  P: Integer;
+begin
+  Result := False;
+  Url := Trim(Url);
+  if Pos('jdbc:oracle:thin:@', Lowercase(Url)) <> 1 then Exit;
+  Delete(Url, 1, Length('jdbc:oracle:thin:@'));
+  if Copy(Url, 1, 2) = '//' then Delete(Url, 1, 2);
+  if (Url = '') or (Url[1] = '(') then Exit;
+  P := Pos('/', Url);
+  if P = 0 then Exit;
+  Service := Copy(Url, P + 1, Length(Url));
+  Url := Copy(Url, 1, P - 1);
+  P := Pos(':', Url);
+  if P > 0 then
+  begin
+    Host := Copy(Url, 1, P - 1);
+    Port := Copy(Url, P + 1, Length(Url));
+  end
+  else
+  begin
+    Host := Url;
+    Port := '1521';
+  end;
+  Result := (Host <> '') and (Service <> '');
+end;
+
+{ Valores iniciais da pagina do Oracle: dados da instalacao anterior (inclusive o antigo DbUrl)
+  ou sugestoes padrao (porta 1521, servico ORCL) }
+procedure LoadDbDefaults;
+var
+  Host, Port, Service: string;
+begin
+  Host := GetPreviousData('DbHost', '');
+  Port := GetPreviousData('DbPort', '');
+  Service := GetPreviousData('DbService', '');
+  if (Host = '') and not ParseOracleJdbcUrl(GetPreviousData('DbUrl', ''), Host, Port, Service) then
+  begin
+    Host := '';
+    Port := '';
+    Service := '';
+  end;
+  if Port = '' then Port := '1521';
+  if Service = '' then Service := 'ORCL';
+  DbPage.Values[0] := Host;
+  DbPage.Values[1] := Port;
+  DbPage.Values[2] := Service;
+  DbPage.Values[3] := GetPreviousData('DbUser', '');
+  DbPage.Values[4] := '';
+end;
+
 { Carrega os valores padrao das paginas a partir do application.yaml da pasta escolhida
   (GetPreviousData tem prioridade). Chamado na inicializacao e sempre que a pasta muda. }
 procedure LoadDefaultsFromDir(const AppDir: string);
@@ -361,13 +422,14 @@ begin
   DbPage := CreateInputQueryPage(RepoPage.ID,
     'Banco de Dados Oracle (Opcional)',
     'Conexao usada para ler gerenciador.id_versaodb e propagar para o WildFly.',
-    'Deixe em branco para configurar posteriormente em .env (ou manter a senha atual em atualizacoes).');
-  DbPage.Add('JDBC URL (ex: jdbc:oracle:thin:@//localhost:1521/ORCL):', False);
+    'Deixe o servidor em branco para configurar posteriormente em .env (ou manter a configuracao atual em atualizacoes). ' +
+    'Em atualizacoes, senha em branco mantem a senha atual.');
+  DbPage.Add('Servidor Oracle (host ou IP; vazio = nao configurar agora):', False);
+  DbPage.Add('Porta:', False);
+  DbPage.Add('Servico (service name):', False);
   DbPage.Add('Usuario Oracle:', False);
   DbPage.Add('Senha Oracle:', True);
-  DbPage.Values[0] := GetPreviousData('DbUrl', '');
-  DbPage.Values[1] := GetPreviousData('DbUser', '');
-  DbPage.Values[2] := '';
+  LoadDbDefaults;
 
   // Pagina 4: Opcoes de Servico e Painel
   OptionsPage := CreateInputOptionPage(DbPage.ID,
@@ -443,8 +505,10 @@ begin
   SetPreviousData(PreviousDataKey, 'RepoUrl', Trim(RepoPage.Values[0]));
   SetPreviousData(PreviousDataKey, 'RepoUser', Trim(RepoPage.Values[1]));
   SetPreviousData(PreviousDataKey, 'ArtifactName', Trim(RepoPage.Values[3]));
-  SetPreviousData(PreviousDataKey, 'DbUrl', Trim(DbPage.Values[0]));
-  SetPreviousData(PreviousDataKey, 'DbUser', Trim(DbPage.Values[1]));
+  SetPreviousData(PreviousDataKey, 'DbHost', Trim(DbPage.Values[0]));
+  SetPreviousData(PreviousDataKey, 'DbPort', Trim(DbPage.Values[1]));
+  SetPreviousData(PreviousDataKey, 'DbService', Trim(DbPage.Values[2]));
+  SetPreviousData(PreviousDataKey, 'DbUser', Trim(DbPage.Values[3]));
   SetPreviousData(PreviousDataKey, 'InstallAgentService', BoolToStrLower(OptionsPage.Values[0]));
   SetPreviousData(PreviousDataKey, 'WithWildflyService', BoolToStrLower(IsEffectiveWildflyService));
   SetPreviousData(PreviousDataKey, 'UiEnabled', BoolToStrLower(OptionsPage.Values[2]));
@@ -635,6 +699,24 @@ begin
     else
       Result := ValidateAccountCredentials(Account, AccountCredPage.Values[1]);
   end
+  else if (CurPageID = DbPage.ID) and (Trim(DbPage.Values[0]) <> '') then
+  begin
+    if StrToIntDef(Trim(DbPage.Values[1]), 0) <= 0 then
+    begin
+      MsgBox('Informe uma porta valida para o Oracle (padrao: 1521).', mbError, MB_OK);
+      Result := False;
+    end
+    else if Trim(DbPage.Values[2]) = '' then
+    begin
+      MsgBox('Informe o servico (service name) do Oracle (ex: ORCL).', mbError, MB_OK);
+      Result := False;
+    end
+    else if Trim(DbPage.Values[3]) = '' then
+    begin
+      MsgBox('Informe o usuario Oracle.', mbError, MB_OK);
+      Result := False;
+    end;
+  end
   else if CurPageID = CentralPage.ID then
   begin
     if Trim(CentralPage.Values[1]) = '' then
@@ -799,7 +881,7 @@ begin
     EffectiveWildflySvc := IsEffectiveWildflyService;
 
     // Passa segredos via variaveis de ambiente (nao via linha de comando)
-    SetEnvironmentVariableW('INIT_DB_PASSWORD', DbPage.Values[2]);
+    SetEnvironmentVariableW('INIT_DB_PASSWORD', DbPage.Values[4]);
     SetEnvironmentVariableW('INIT_ENROLL_KEY', EffectiveEnrollKey);
 
     InitParams := 'init --non-interactive' + ' --dir ' + QuoteArg(AppDir);
@@ -850,8 +932,8 @@ begin
     if Trim(DbPage.Values[0]) <> '' then
     begin
       InitParams := InitParams +
-        ' --db-url ' + QuoteArg(Trim(DbPage.Values[0])) +
-        ' --db-user ' + QuoteArg(Trim(DbPage.Values[1]));
+        ' --db-url ' + QuoteArg(BuildOracleJdbcUrl) +
+        ' --db-user ' + QuoteArg(Trim(DbPage.Values[3]));
     end;
 
     if not Exec(ExePath, InitParams, AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then

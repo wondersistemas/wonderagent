@@ -12,7 +12,7 @@ Este diretório contém o script do instalador gráfico Windows (`wonderagent.is
   0c. **Pacote offline** (só no modo offline, opcional; `/Bundle=` na linha de comando): importado após o `init` (`bundle import`; com `--apply` se o serviço não for instalado).
   1. **Servidor Central**: `Client ID`, `URL`, `Token JWT`, intervalo de poll e, no instalador genérico, `Chave de cadastro automático` — omitida com acesso embutido (exceto no avançado) e no modo offline. Client ID vazio = cadastro automático (exige a chave, embutida ou digitada; o token é ignorado). Com Client ID, o token é obrigatório, exceto em upgrade com `AGENT_JWT_TOKEN` já no `.env`.
   2. **Repositório & Aplicação**: URL/usuário/senha do Reposilite e nome do WAR — idem.
-  3. **Oracle (opcional)**: `DB_URL`, `DB_USERNAME`, `DB_PASSWORD`.
+  3. **Oracle (opcional)**: servidor, porta (sugestão `1521`) e serviço (sugestão `ORCL`) — o instalador monta `DB_URL` como `jdbc:oracle:thin:@//<servidor>:<porta>/<serviço>` —, usuário e senha (`DB_USERNAME`, `DB_PASSWORD`). Servidor em branco = não configura agora (em upgrade, mantém o `.env`). Formatos especiais (TNS, SID) só editando o `.env` ou via `db-config`.
   4. **Serviços & Recursos**: registro automático do `WonderAgent` e opcionalmente do `WildFly` via **WinSW**, painel web local (`http://127.0.0.1:9898`) e auto-update.
   5. **Conta do serviço**: `LocalSystem` ou usuário específico (certificado A3 no perfil do usuário do desktop) para os dois serviços, validado via `LogonUser`; a senha vai para `install` só por variável de ambiente (`INSTALL_SERVICE_PASSWORD`).
 - ACL da pasta: SYSTEM, Administradores, o usuário que está instalando e (se escolhido) o usuário do serviço, todos com Controle Total.

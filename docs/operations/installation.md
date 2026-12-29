@@ -43,7 +43,8 @@ O assistente gráfico:
    Sem acesso embutido (ou no avançado), coleta URL do central, credenciais do Reposilite e a
    identificação: **Client ID vazio = cadastro automático** (no genérico, digite a chave de cadastro
    no último campo; no embutido ela já vem no build) ou Client ID + token JWT do dashboard para
-   cadastro manual (em upgrade, token em branco mantém o do `.env`). O banco Oracle é opcional — sem ele, o deploy do WAR fica
+   cadastro manual (em upgrade, token em branco mantém o do `.env`). O banco Oracle é opcional e é informado como
+   servidor, porta (sugestão `1521`) e serviço (sugestão `ORCL`) — o instalador monta a JDBC URL; sem ele, o deploy do WAR fica
    **aguardando banco** (ver [offline.md](offline.md#instalação-parcial-banco-ausente-ou-inacessível)).
    Se o cadastro não puder ser feito na hora (sem rede), o instalador avisa e o serviço tenta a cada ciclo.
 3. Pergunta a **conta do serviço**: conta padrão de serviços (`LocalSystem`) ou um **usuário específico**
