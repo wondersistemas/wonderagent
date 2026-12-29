@@ -24,6 +24,48 @@
     "allDeclaredMethods": true
   },
   {
+    "name": "br.com.wonder.agent.model.config.ServerInfo",
+    "allDeclaredConstructors": true,
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true
+  },
+  {
+    "name": "br.com.wonder.agent.model.config.EnrollRequest",
+    "allDeclaredConstructors": true,
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true
+  },
+  {
+    "name": "br.com.wonder.agent.model.config.EnrollResponse",
+    "allDeclaredConstructors": true,
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true
+  },
+  {
+    "name": "br.com.wonder.agent.model.bundle.BundleManifest",
+    "allDeclaredConstructors": true,
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true
+  },
+  {
+    "name": "br.com.wonder.agent.model.bundle.BundleManifest$BundleFile",
+    "allDeclaredConstructors": true,
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true
+  },
+  {
+    "name": "br.com.wonder.agent.core.offline.OfflineDesiredState",
+    "allDeclaredConstructors": true,
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true
+  },
+  {
+    "name": "br.com.wonder.agent.core.offline.OfflineReport",
+    "allDeclaredConstructors": true,
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true
+  },
+  {
     "name": "br.com.wonder.agent.model.state.RuntimeState",
     "allDeclaredConstructors": true,
     "allDeclaredFields": true,
@@ -71,8 +113,12 @@
   {
     "name": "java.util.zip.ZipEntry",
     "fields": [
-      {"name": "extraAttributes"},
-      {"name": "externalFileAttributes"}
+      {
+        "name": "extraAttributes"
+      },
+      {
+        "name": "externalFileAttributes"
+      }
     ]
   }
 ]

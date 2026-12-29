@@ -4,6 +4,7 @@ import br.com.wonder.agent.core.config.AgentConfigInitializer;
 import br.com.wonder.agent.core.service.WinSwServiceManager;
 import br.com.wonder.agent.model.config.DesiredState;
 import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
@@ -79,6 +80,10 @@ public class AgentSelfUpdater {
 
     @ConfigProperty(name = "agent.jwt-token", defaultValue = "")
     Optional<String> jwtToken;
+
+    /** Token atualizado após cadastro automático; {@link #jwtToken} é o fallback (testes). */
+    @Inject
+    br.com.wonder.agent.core.identity.AgentIdentity identity;
 
     @ConfigProperty(name = "agent.self-update.enabled", defaultValue = "true")
     boolean selfUpdateEnabled;
@@ -636,7 +641,9 @@ public class AgentSelfUpdater {
             reqBuilder.header("Authorization", "Basic " + basic);
             return;
         }
-        String token = jwtToken != null ? jwtToken.orElse("") : "";
+        String token = identity != null
+                ? identity.token().orElse("")
+                : (jwtToken != null ? jwtToken.orElse("") : "");
         if (centralUrl != null && !centralUrl.isBlank() && !token.isBlank() && matchesConfiguredBaseUri(targetUri, centralUrl)) {
             reqBuilder.header("Authorization", "Bearer " + token);
         }

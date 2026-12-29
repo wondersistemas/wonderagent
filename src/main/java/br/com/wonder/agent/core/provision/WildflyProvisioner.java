@@ -248,6 +248,8 @@ public class WildflyProvisioner {
         }
 
         progress.accept("Aplicando WildFly " + targetVersion + " a partir do cache...");
+        // Extrair sobre um WildFly rodando falha no Windows (arquivos bloqueados) — mesmo cuidado do ensureVersion
+        stopRuntimeIfRunning(progress);
         extractZip(zipFile, Path.of(wildflyHome));
         // A extração reescreve standalone/configuration — o usuário admin e as
         // variáveis de ambiente precisam ser reaplicados.
@@ -328,6 +330,34 @@ public class WildflyProvisioner {
         } catch (Exception e) {
             log.warn("Não foi possível sincronizar JAVA_HOME no .env do WildFly: {}", e.getMessage());
             progress.accept("  AVISO: falha ao gravar JAVA_HOME no .env do WildFly: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Troca as credenciais de banco em runtime (painel local / {@code db-config}) e as propaga
+     * para o {@code .env} do WildFly, se ele já estiver provisionado. Senha vazia mantém a atual.
+     *
+     * @return {@code true} se o .env do WildFly foi alterado
+     */
+    public synchronized boolean updateDatabaseEnv(String url, String user, String password, Consumer<String> progress) {
+        this.dbUrl = Optional.ofNullable(url);
+        this.dbUsername = Optional.ofNullable(user);
+        if (password != null && !password.isBlank()) this.dbPassword = Optional.of(password);
+        if (!Files.isDirectory(Path.of(wildflyHome))) {
+            log.debug("WildFly ainda não provisionado em {} — credenciais de banco aplicadas no próximo provisionamento", wildflyHome);
+            return false;
+        }
+        Path envFile = Path.of(wildflyHome, ".env");
+        String before = readQuietly(envFile);
+        syncDatabaseEnvVars(envFile, progress);
+        return !before.equals(readQuietly(envFile));
+    }
+
+    private static String readQuietly(Path file) {
+        try {
+            return Files.exists(file) ? Files.readString(file) : "";
+        } catch (IOException e) {
+            return "";
         }
     }
 
@@ -526,6 +556,16 @@ public class WildflyProvisioner {
         ArchiveExtractor.extractZip(zipFile, targetDir);
     }
 
+    /** Versão do wildfly-provisioning instalada em {@code driver.wildfly.home} (marker), se houver. */
+    public Optional<String> installedVersion() {
+        return Optional.ofNullable(readInstalledVersion()).filter(v -> !v.isBlank());
+    }
+
+    /** Diretório raiz do WildFly gerenciado. */
+    public String wildflyHome() {
+        return wildflyHome;
+    }
+
     String readInstalledVersion() {
         Path marker = Path.of(wildflyHome, VERSION_MARKER);
         try {
@@ -584,6 +624,11 @@ public class WildflyProvisioner {
         } catch (IOException e) {
             return null;
         }
+    }
+
+    /** Nome do ZIP do WildFly no cache ({@code download.temp-dir}) — ex: wildfly-provisioning-1.0.0-dist.zip. */
+    public static String cacheFileName(String version) {
+        return ARTIFACT_ID + "-" + version + "-" + CLASSIFIER + ".zip";
     }
 
     private static String extractVersionFromFilename(String filename) {

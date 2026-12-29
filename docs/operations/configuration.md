@@ -70,8 +70,20 @@ Variáveis lidas pelo agente na inicialização. Localização:
 > `cmd.exe`/bash e recebe o valor já resolvido.
 
 ```env
-# Token JWT de autenticação no servidor central (obrigatório)
+# Token de autenticação no servidor central — gravado pelo cadastro automático
+# (ou informado manualmente no cadastro pelo dashboard)
 AGENT_JWT_TOKEN=eyJhbGciOiJIUzI1NiJ9...
+
+# Cadastro automático pendente (pré-instalação sem rede): o agente tenta a cada ciclo
+# e remove a chave após cadastrar
+# AGENT_ENROLL_KEY=<chave de cadastro>
+# AGENT_DISPLAY_NAME=Cliente X - Produção
+
+# online (padrão) | offline (sem central/Reposilite; atualizações por pacote — ver offline.md)
+# AGENT_MODE=online
+
+# Segura o deploy do WAR enquanto o banco não responde (padrão true)
+# AGENT_DEPLOY_REQUIRE_DB=true
 
 # Credenciais do Reposilite
 WONDER_REPO_USERNAME=wnfe-deploy
@@ -108,14 +120,21 @@ WILDFLY_SERVICE_NAME=WildFly
 | Propriedade | Obrigatório | Padrão | Descrição |
 |---|---|---|---|
 | `agent.home` | Não | `${user.dir}/wonderagent-data` (`C:/ProgramData/WonderAgent` no `init`) | Raiz de logs, downloads e WildFly padrão |
-| `agent.client-id` | Sim | — | Identificador único desta instalação |
+| `agent.client-id` | Sim¹ | — | Identificador único desta instalação. Vazio/`CONFIGURE-ME` + `agent.enroll-key` = cadastro automático |
 | `agent.central-url` | Sim | `https://deploy.wonder.com.br` | URL base do servidor central Wonder. Gravada literalmente pelo `init`; sobrescreva com `AGENT_CENTRAL_URL` no `.env` (`CENTRAL_URL` só vale quando o YAML mantém o placeholder `${CENTRAL_URL:...}`) |
-| `agent.jwt-token` | Sim | `` | Token JWT desta instalação (`AGENT_JWT_TOKEN` no `.env`) |
+| `agent.jwt-token` | Sim¹ | `` | Token JWT desta instalação (`AGENT_JWT_TOKEN` no `.env`) |
+| `agent.enroll-key` | Não | `` | Chave de cadastro automático (`AGENT_ENROLL_KEY`); removida do `.env` após o cadastro |
+| `agent.display-name` | Não | `` | Nome enviado no cadastro (`AGENT_DISPLAY_NAME`); vazio = hostname |
+| `agent.mode` | Não | `online` | `online` ou `offline` (`AGENT_MODE`). Offline: não fala com central/Reposilite, sem auto-update; usa o pacote importado ([offline.md](offline.md)) |
+| `agent.deploy.require-db` | Não | `true` | Segura o deploy do WAR enquanto o banco não estiver `OK` (status `AGUARDANDO_BANCO`, não é falha). JDK/WildFly são provisionados e o WAR fica em cache (`AGENT_DEPLOY_REQUIRE_DB`) |
 | `agent.poll-interval` | Não | `PT300S` | Intervalo entre ciclos (ISO 8601: `PT30S`, `PT5M`) |
 | `agent.version` | Não | `@agent.build.version@` | Versão empacotada no build Maven (não alterar manualmente) |
 | `agent.ui.enabled` | Não | `true` | Habilita o painel web local em `127.0.0.1` (`AGENT_UI_ENABLED`) |
 | `agent.ui.port` | Não | `9898` | Porta loopback do painel web local (`AGENT_UI_PORT`) |
 | `agent.self-update.enabled` | Não | `true` | Habilita auto-atualização automática do `wonderagent.exe` (`AGENT_SELF_UPDATE_ENABLED`) |
+
+¹ Obrigatórios no modo online após o cadastro; com o cadastro automático são preenchidos pelo agente
+(`enroll` / `init --enroll-key`). Dispensáveis no modo offline.
 
 ---
 

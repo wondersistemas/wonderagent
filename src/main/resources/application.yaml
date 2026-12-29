@@ -5,6 +5,18 @@ agent:
   home: "${wonder.default.home:${user.dir}/wonderagent-data}" # raiz de logs, downloads e wildfly padrão
   central-url: "${CENTRAL_URL:https://deploy.wonder.com.br}"
   jwt-token: "${AGENT_JWT_TOKEN:}"
+  # online (padrão): consulta o servidor central a cada poll.
+  # offline: sem rede — o estado desejado vem do último pacote importado (wonderagent bundle import).
+  mode: "${AGENT_MODE:online}"
+  # Chave de cadastro automático (gravada pelo instalador). Enquanto não houver client-id/token,
+  # o agente se cadastra em {central-url}/api/v1/enroll; após o cadastro a chave é removida do .env.
+  enroll-key: "${AGENT_ENROLL_KEY:}"
+  # Nome sugerido para a instalação no cadastro automático (padrão: hostname)
+  display-name: "${AGENT_DISPLAY_NAME:}"
+  deploy:
+    # true (padrão): com o banco não configurado ou inacessível, o agente provisiona JDK/WildFly e baixa
+    # o WAR, mas retém o deploy (status AGUARDANDO_BANCO) até o banco responder.
+    require-db: "${AGENT_DEPLOY_REQUIRE_DB:true}"
   ui:
     enabled: "${AGENT_UI_ENABLED:true}"
     port: "${AGENT_UI_PORT:9898}"

@@ -27,7 +27,7 @@ central via HTTPS e aplica atualizações de forma autônoma.
 
 | Documento | Quando consultar |
 |---|---|
-| [api/central-api.md](api/central-api.md) | Endpoints consumidos pelo agente (contrato completo) |
+| [api/central-api.md](api/central-api.md) | Endpoints consumidos pelo agente (contrato completo, cadastro, pacote offline e relatório) |
 | [api/agent-cli.md](api/agent-cli.md) | Comandos CLI com exemplos |
 
 ## Drivers
@@ -42,7 +42,8 @@ central via HTTPS e aplica atualizações de forma autônoma.
 
 | Documento | Quando consultar |
 |---|---|
-| [operations/installation.md](operations/installation.md) | Onboarding de nova instalação passo a passo |
+| [operations/installation.md](operations/installation.md) | Onboarding de nova instalação passo a passo (instalador com cadastro automático) |
+| [operations/offline.md](operations/offline.md) | Instalação parcial (banco ausente, pré-instalação na Wonder) e operação offline por pacote |
 | [operations/configuration.md](operations/configuration.md) | Referência completa do application.yaml |
 | [operations/troubleshooting.md](operations/troubleshooting.md) | Estados problemáticos e como resolver |
 | [operations/updating-agent.md](operations/updating-agent.md) | Como atualizar o próprio agente |

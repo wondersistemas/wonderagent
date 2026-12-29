@@ -6,12 +6,23 @@
     Execute dentro do "x64 Native Tools Command Prompt for VS 2022" (ou PowerShell com ambiente MSVC carregado).
     Requer: GraalVM JDK 21+ (native-image), Maven 3.9+ e Inno Setup 6 (ISCC.exe).
 
+    Acesso embutido: se packaging\windows\installer-secrets.ps1 existir (ou -SecretsFile), a URL do servidor
+    central, a chave de cadastro e as credenciais do Reposilite sao compiladas no instalador. O tecnico nao digita
+    credenciais e o agente se cadastra sozinho no wonder-central. Sem o arquivo, gera o instalador generico.
+    O setup.exe com acesso embutido contem segredos (extraiveis com innoextract): distribua so internamente e
+    use um usuario do Reposilite somente-leitura.
+
 .EXAMPLE
     .\packaging\windows\build-installer.ps1
     .\packaging\windows\build-installer.ps1 -SkipNativeBuild -Version 1.0.0
+    .\packaging\windows\build-installer.ps1 -SkipNativeBuild -NoEmbeddedAccess
 #>
 param(
     [switch]$SkipNativeBuild,
+    # Arquivo com $WonderCentralUrl, $WonderEnrollKey, $WonderRepoUrl, $WonderRepoUser, $WonderRepoPassword
+    [string]$SecretsFile = "",
+    # Gera o instalador generico mesmo com installer-secrets.ps1 presente
+    [switch]$NoEmbeddedAccess,
     [string]$Version = "",
     [string]$WinSwVersion = "v2.12.0",
     # SHA-256 do WinSW-x64.exe da versao acima. O WinSW roda como SYSTEM em todos os clientes:
@@ -162,9 +173,43 @@ if (-not $Iscc) {
     throw "Inno Setup 6 (ISCC.exe) nao encontrado. Instale com: winget install JRSoftware.InnoSetup"
 }
 
+# 5. Acesso embutido (opcional): installer-secrets.ps1 (fora do git) ou variaveis WONDER_INSTALLER_*
+function Escape-PascalString([string]$Value) {
+    if ($null -eq $Value) { return "" }
+    if ($Value -match '[\r\n"]') { throw "Valor de acesso embutido contem quebra de linha ou aspas duplas (nao suportado)." }
+    return $Value.Replace("'", "''")
+}
+
+$WonderCentralUrl = $env:WONDER_INSTALLER_CENTRAL_URL
+$WonderEnrollKey  = $env:WONDER_INSTALLER_ENROLL_KEY
+$WonderRepoUrl    = $env:WONDER_INSTALLER_REPO_URL
+$WonderRepoUser   = $env:WONDER_INSTALLER_REPO_USER
+$WonderRepoPassword = $env:WONDER_INSTALLER_REPO_PASSWORD
+$SecretsPath = if ($SecretsFile) { $SecretsFile } else { Join-Path $PSScriptRoot "installer-secrets.ps1" }
+if (-not $NoEmbeddedAccess -and (Test-Path $SecretsPath)) {
+    . $SecretsPath
+    Write-Host "    Acesso embutido carregado de $SecretsPath" -ForegroundColor DarkGray
+}
+
+$IsccArgs = @("/DAppVersion=$Version")
+if (-not $NoEmbeddedAccess -and -not [string]::IsNullOrWhiteSpace($WonderEnrollKey)) {
+    if ([string]::IsNullOrWhiteSpace($WonderCentralUrl)) {
+        throw "Acesso embutido requer `$WonderCentralUrl junto com `$WonderEnrollKey."
+    }
+    $IsccArgs += "/DCentralUrl=$(Escape-PascalString $WonderCentralUrl.Trim())"
+    $IsccArgs += "/DEnrollKey=$(Escape-PascalString $WonderEnrollKey.Trim())"
+    if ($WonderRepoUrl)      { $IsccArgs += "/DRepoUrl=$(Escape-PascalString $WonderRepoUrl.Trim())" }
+    if ($WonderRepoUser)     { $IsccArgs += "/DRepoUser=$(Escape-PascalString $WonderRepoUser.Trim())" }
+    if ($WonderRepoPassword) { $IsccArgs += "/DRepoPassword=$(Escape-PascalString $WonderRepoPassword)" }
+    # Nunca imprime os valores (logs de build/CI)
+    Write-Host "    Instalador COM acesso embutido (central: $($WonderCentralUrl.Trim()); Reposilite: $(if ($WonderRepoUrl) { $WonderRepoUrl.Trim() } else { 'padrao' }))" -ForegroundColor Yellow
+} else {
+    Write-Host "    Instalador generico (sem acesso embutido)" -ForegroundColor DarkGray
+}
+
 Write-Host "[3/3] Gerando instalador via Inno Setup ($Iscc)..." -ForegroundColor Yellow
 $IssFile = Join-Path $PSScriptRoot "wonderagent.iss"
-& $Iscc "/DAppVersion=$Version" $IssFile
+& $Iscc @IsccArgs $IssFile
 if ($LASTEXITCODE -ne 0) { throw "ISCC.exe falhou (exit $LASTEXITCODE)" }
 
 $SetupExe = Join-Path $OutDir "WonderAgent-Setup-$Version.exe"

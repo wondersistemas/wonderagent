@@ -2,9 +2,18 @@ package br.com.wonder.agent.core.poll;
 
 import br.com.wonder.agent.central.CentralClient;
 import br.com.wonder.agent.core.db.DatabaseVersionReader;
+import br.com.wonder.agent.core.db.DbProbe;
 import br.com.wonder.agent.core.deploy.DeployPipeline;
 import br.com.wonder.agent.core.download.ArtifactDownloader;
 import br.com.wonder.agent.core.download.ZsyncChecksumReader;
+import br.com.wonder.agent.core.identity.AgentIdentity;
+import br.com.wonder.agent.core.identity.EnrollmentService;
+import br.com.wonder.agent.core.identity.ServerInfoCollector;
+import br.com.wonder.agent.core.offline.BundleImporter;
+import br.com.wonder.agent.core.offline.OfflineDesiredState;
+import br.com.wonder.agent.core.offline.OfflineStore;
+import br.com.wonder.agent.model.bundle.BundleManifest;
+import br.com.wonder.agent.model.util.FileChecksum;
 import br.com.wonder.agent.core.provision.JdkProvisioner;
 import br.com.wonder.agent.core.provision.WildflyProvisioner;
 import br.com.wonder.agent.core.update.AgentSelfUpdater;
@@ -49,6 +58,15 @@ public class AgentOrchestrator {
 
     public static final String ORCHESTRATOR_LOCK_FILE = ".orchestrator.lock";
 
+    /** {@code pendingReason} reportado quando o deploy fica retido por falta de banco. */
+    public static final String PENDING_DB = "AGUARDANDO_BANCO";
+
+    static final String NO_BUNDLE_MESSAGE =
+            "Modo offline: nenhum pacote importado ainda (painel local ou 'wonderagent bundle import <pacote.zip>').";
+
+    static final String NO_DESIRED_STATE_MESSAGE =
+            "Instalação cadastrada no servidor central, mas ainda sem versão definida — nada a fazer.";
+
     /** Resultado de um ciclo manual de poll. */
     public enum PollOutcome {
         /** Ciclo executou e terminou sem falha (inclui "já está na última versão"). */
@@ -68,7 +86,16 @@ public class AgentOrchestrator {
     @Inject DatabaseVersionReader databaseVersionReader;
     @Inject ZsyncChecksumReader zsyncChecksumReader;
     @Inject AgentSelfUpdater selfUpdater;
+    @Inject AgentIdentity identity;
+    @Inject EnrollmentService enrollmentService;
+    @Inject ServerInfoCollector serverInfoCollector;
+    @Inject OfflineStore offlineStore;
 
+    /** online | offline — offline não fala com o central nem com o Reposilite (pacotes importados). */
+    @ConfigProperty(name = "agent.mode", defaultValue = "online")
+    String agentMode;
+
+    /** Fallback quando {@link #identity} não é injetado (testes unitários). */
     @ConfigProperty(name = "agent.client-id")
     String clientId;
 
@@ -80,6 +107,10 @@ public class AgentOrchestrator {
 
     @ConfigProperty(name = "agent.home", defaultValue = "wonderagent-data")
     String agentHome;
+
+    /** Retém o deploy do WAR enquanto o banco não responde (instalação parcial). */
+    @ConfigProperty(name = "agent.deploy.require-db", defaultValue = "true")
+    boolean requireDb;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final Object fileLockMonitor = new Object();
@@ -256,7 +287,7 @@ public class AgentOrchestrator {
         AtomicBoolean succeeded = new AtomicBoolean(false);
         boolean ran = tryRunExclusive(() -> succeeded.set(doPoll(progress)));
         if (!ran) {
-            log.info("Ciclo de poll já em execução — solicitação manual ignorada (clientId={})", clientId);
+            log.info("Ciclo de poll já em execução — solicitação manual ignorada (clientId={})", clientId());
             progress.accept("Já existe um ciclo de verificação/deploy em andamento.");
             return PollOutcome.BUSY;
         }
@@ -273,13 +304,13 @@ public class AgentOrchestrator {
             return;
         }
         boolean ran = tryRunExclusive(() -> {
-            log.debug("Iniciando ciclo de poll — clientId={}", clientId);
+            log.debug("Iniciando ciclo de poll — clientId={}", clientId());
             if (!doPoll(msg -> {})) {
-                log.warn("Ciclo de poll terminou com falha — clientId={}", clientId);
+                log.warn("Ciclo de poll terminou com falha — clientId={}", clientId());
             }
         });
         if (!ran) {
-            log.debug("Ciclo anterior (ou outro processo) ainda em execução, pulando — clientId={}", clientId);
+            log.debug("Ciclo anterior (ou outro processo) ainda em execução, pulando — clientId={}", clientId());
         }
     }
 
@@ -290,7 +321,12 @@ public class AgentOrchestrator {
      * @return o artefato baixado, ou vazio se já está na última versão (ou se auto-update foi iniciado)
      */
     public Optional<Artifact> update(Consumer<String> progress) {
-        return checkForUpdate(progress).artifact();
+        return (isOffline() ? checkOfflineBundle(progress) : checkForUpdate(progress)).artifact();
+    }
+
+    /** {@code agent.mode=offline}: sem central/Reposilite — o estado desejado vem do último pacote importado. */
+    public boolean isOffline() {
+        return "offline".equalsIgnoreCase(agentMode != null ? agentMode.strip() : null);
     }
 
     /**
@@ -303,16 +339,31 @@ public class AgentOrchestrator {
     }
 
     private UpdateOutcome checkForUpdate(Consumer<String> progress) {
+        if (isOffline()) return checkOfflineBundle(progress);
         try {
+            if (!ensureEnrolled(progress)) {
+                return UpdateOutcome.failed();
+            }
             progress.accept("Verificando versão disponível no servidor central...");
-            DesiredState desired = centralClient.fetchDesiredState(clientId);
+            Optional<DesiredState> maybeDesired = centralClient.fetchDesiredState(clientId());
+            if (maybeDesired.isEmpty()) {
+                progress.accept(NO_DESIRED_STATE_MESSAGE);
+                reportStatus(driver.getInstalledVersion(), null);
+                return new UpdateOutcome(true, Optional.empty());
+            }
+            DesiredState desired = maybeDesired.get();
 
             if (selfUpdater != null && selfUpdater.checkAndApply(desired, progress)) {
                 progress.accept("Auto-update do agente iniciado — encerrando ciclo atual.");
                 return new UpdateOutcome(true, Optional.empty());
             }
 
-            ProvisioningOutcome prov = provisionRuntime(desired, progress);
+            ProvisioningOutcome prov = provisionRuntime(
+                    jdkProvisioner != null && jdkProvisioner.isManaged(desired.jdkVersion()), desired.jdkVersion(),
+                    desired.wildflyVersion(),
+                    (v, p) -> jdkProvisioner.ensureVersion(v, p),
+                    (v, p) -> wildflyProvisioner.ensureVersion(v, p),
+                    progress);
 
             WarDownloadOutcome war = checkAndDownloadWar(desired, true, progress);
             return new UpdateOutcome(war.succeeded() && !prov.failed(), war.artifact(), prov.restartRuntime());
@@ -325,14 +376,76 @@ public class AgentOrchestrator {
 
     private record ProvisioningOutcome(boolean failed, boolean restartRuntime) {}
 
+    @FunctionalInterface
+    private interface ProvisionStep {
+        /** @return {@code true} se algo mudou (JAVA_HOME do WildFly / WildFly reprovisionado) */
+        boolean apply(String version, Consumer<String> progress) throws WildflyProvisioner.ProvisioningException;
+    }
+
+    /**
+     * Modo offline: provisiona a partir do pacote importado e decide se há WAR a deployar.
+     * Mesmo contrato de {@link #checkForUpdate}: o deploy (com o gate de banco) fica no {@link #doPoll}.
+     */
+    private UpdateOutcome checkOfflineBundle(Consumer<String> progress) {
+        try {
+            Optional<OfflineDesiredState> maybe = offlineStore != null ? offlineStore.loadDesiredState() : Optional.empty();
+            if (maybe.isEmpty()) {
+                progress.accept(NO_BUNDLE_MESSAGE);
+                reportStatus(driver.getInstalledVersion(), null);
+                return new UpdateOutcome(true, Optional.empty());
+            }
+            OfflineDesiredState state = maybe.get();
+            BundleManifest m = state.manifest();
+            progress.accept("Modo offline — pacote importado em " + state.importedAt() + ": " + BundleImporter.describe(m));
+
+            ProvisioningOutcome prov = provisionRuntime(
+                    jdkProvisioner != null && m.jdkVersion() != null, m.jdkVersion(), m.wildflyVersion(),
+                    (v, p) -> jdkProvisioner.applyFromCache(v, p),
+                    (v, p) -> wildflyProvisioner.applyFromCache(v, p),
+                    progress);
+
+            Optional<Artifact> war = offlineWar(state, progress);
+            if (war.isEmpty()) reportStatus(driver.getInstalledVersion(), null);
+            return new UpdateOutcome(!prov.failed(), war, prov.restartRuntime());
+        } catch (Exception e) {
+            log.error("Erro no ciclo offline", e);
+            progress.accept("ERRO: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
+            return UpdateOutcome.failed();
+        }
+    }
+
+    /** WAR do pacote a deployar, ou vazio se o pacote não traz WAR ou ele já está instalado. */
+    private Optional<Artifact> offlineWar(OfflineDesiredState state, Consumer<String> progress) {
+        BundleManifest m = state.manifest();
+        if (state.warFile() == null || m.version() == null) return Optional.empty();
+        Path war = Path.of(state.warFile());
+        if (!Files.isRegularFile(war)) {
+            throw new IllegalStateException("WAR do pacote não encontrado em " + war + " — importe o pacote novamente");
+        }
+        String installed = driver.getInstalledVersion();
+        if (m.version().equals(installed)) {
+            Optional<String> local = driver.getInstalledChecksum();
+            String cached = FileChecksum.sha1OrNull(war);
+            if (local.isPresent() && local.get().equals(cached)) {
+                progress.accept("Já está na versão do pacote: " + installed);
+                return Optional.empty();
+            }
+            progress.accept("Checksum do WAR instalado difere do pacote — reaplicando " + m.version());
+        } else {
+            progress.accept("Nova versão no pacote: " + (installed != null ? installed : "(nenhuma)") + " → " + m.version());
+        }
+        return Optional.of(new Artifact(m.artifactId(), m.version(), null, war));
+    }
+
     /**
      * Provisiona o JDK e, em seguida, o WildFly. O JDK é pré-requisito: se falhar, o WildFly
      * não é provisionado neste ciclo. Quando o JAVA_HOME muda com o WildFly rodando, ele é
      * parado aqui — o novo JDK só vale após restart, feito pelo deploy ou ao fim do ciclo.
      */
-    private ProvisioningOutcome provisionRuntime(DesiredState desired, Consumer<String> progress) {
-        boolean manageJdk = jdkProvisioner != null && jdkProvisioner.isManaged(desired.jdkVersion());
-        boolean manageWildfly = desired.wildflyVersion() != null;
+    private ProvisioningOutcome provisionRuntime(boolean manageJdk, String jdkVersion, String wildflyVersion,
+                                                 ProvisionStep jdkStep, ProvisionStep wildflyStep,
+                                                 Consumer<String> progress) {
+        boolean manageWildfly = wildflyVersion != null;
         if (!manageJdk && !manageWildfly) return new ProvisioningOutcome(false, false);
 
         boolean wasRunning = driver.detectState() == RuntimeState.RUNNING;
@@ -342,24 +455,24 @@ public class AgentOrchestrator {
 
         if (manageJdk) {
             try {
-                jdkChanged = jdkProvisioner.ensureVersion(desired.jdkVersion(), progress);
+                jdkChanged = jdkStep.apply(jdkVersion, progress);
             } catch (WildflyProvisioner.ProvisioningException e) {
-                log.error("Falha ao provisionar JDK {}: {}", desired.jdkVersion(), e.getMessage());
-                progress.accept("ERRO no provisionamento do JDK " + desired.jdkVersion() + ": " + e.getMessage());
+                log.error("Falha ao provisionar JDK {}: {}", jdkVersion, e.getMessage());
+                progress.accept("ERRO no provisionamento do JDK " + jdkVersion + ": " + e.getMessage());
                 failed = true;
             }
         }
 
         if (manageWildfly) {
             if (failed) {
-                progress.accept("Provisionamento do WildFly " + desired.wildflyVersion()
+                progress.accept("Provisionamento do WildFly " + wildflyVersion
                         + " adiado: o JDK é pré-requisito e falhou.");
             } else {
                 try {
-                    wildflyChanged = wildflyProvisioner.ensureVersion(desired.wildflyVersion(), progress);
+                    wildflyChanged = wildflyStep.apply(wildflyVersion, progress);
                 } catch (WildflyProvisioner.ProvisioningException e) {
-                    log.error("Falha ao provisionar WildFly {}: {}", desired.wildflyVersion(), e.getMessage());
-                    progress.accept("ERRO no provisionamento do WildFly " + desired.wildflyVersion()
+                    log.error("Falha ao provisionar WildFly {}: {}", wildflyVersion, e.getMessage());
+                    progress.accept("ERRO no provisionamento do WildFly " + wildflyVersion
                             + ": " + e.getMessage());
                     failed = true;
                 }
@@ -386,10 +499,21 @@ public class AgentOrchestrator {
      * @return {@code true} se o artefato foi baixado ou já estava atualizado; {@code false} em caso de falha
      */
     public boolean downloadArtifactOnly(Consumer<String> progress) {
+        if (isOffline()) {
+            progress.accept("Modo offline: não há download — importe um pacote com 'wonderagent bundle import <pacote.zip>'.");
+            return true;
+        }
         try {
+            if (!ensureEnrolled(progress)) {
+                return false;
+            }
             progress.accept("Verificando versão disponível no servidor central...");
-            DesiredState desired = centralClient.fetchDesiredState(clientId);
-            return checkAndDownloadWar(desired, false, progress).succeeded();
+            Optional<DesiredState> desired = centralClient.fetchDesiredState(clientId());
+            if (desired.isEmpty()) {
+                progress.accept(NO_DESIRED_STATE_MESSAGE);
+                return true;
+            }
+            return checkAndDownloadWar(desired.get(), false, progress).succeeded();
         } catch (Exception e) {
             log.error("Erro ao baixar atualização do artefato", e);
             progress.accept("ERRO: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
@@ -496,9 +620,26 @@ public class AgentOrchestrator {
     private boolean doPoll(Consumer<String> progress) {
         UpdateOutcome outcome = checkForUpdate(progress);
         if (outcome.succeeded() && outcome.artifact().isPresent()) {
+            Artifact artifact = outcome.artifact().get();
+            DbProbe db = requireDb ? probeDb() : null;
+            if (db != null && !db.isOk()) {
+                // Instalação parcial: WAR fica em cache e o deploy é refeito quando o banco responder.
+                // Não é falha — sem FAILURE, sem rollback, sem deploy-result no central.
+                log.info("Deploy da versão {} retido: banco {}", artifact.version(), db.describe());
+                progress.accept("Deploy da versão " + artifact.version() + " aguardando banco de dados ("
+                        + db.describe() + "). O WAR fica em cache; o deploy ocorre quando o banco responder.");
+                if (!restartRuntimeIfNeeded(outcome, progress)) return false;
+                reportStatus(driver.getInstalledVersion(), null, db, PENDING_DB);
+                return true;
+            }
             // O DeployPipeline reinicia o runtime — cobre também o restart pós-provisionamento
-            return deployArtifact(outcome.artifact().get(), progress);
+            return deployArtifact(artifact, progress);
         }
+        return restartRuntimeIfNeeded(outcome, progress) && outcome.succeeded();
+    }
+
+    /** @return {@code false} se o WildFly precisava voltar após o provisionamento e não voltou */
+    private boolean restartRuntimeIfNeeded(UpdateOutcome outcome, Consumer<String> progress) {
         if (outcome.restartRuntime() && driver.detectState() != RuntimeState.RUNNING) {
             progress.accept("Reiniciando WildFly após provisionamento...");
             if (!driver.start()) {
@@ -508,13 +649,32 @@ public class AgentOrchestrator {
             }
             progress.accept("WildFly reiniciado.");
         }
-        return outcome.succeeded();
+        return true;
+    }
+
+    /**
+     * Cadastro automático antes de falar com o central.
+     *
+     * @return {@code false} se há cadastro pendente que falhou (sem credenciais para consultar o central)
+     */
+    private boolean ensureEnrolled(Consumer<String> progress) {
+        if (enrollmentService == null) return true;
+        return enrollmentService.ensureEnrolled(progress) != EnrollmentService.Outcome.FAILED;
+    }
+
+    private DbProbe probeDb() {
+        DbProbe probe = databaseVersionReader != null ? databaseVersionReader.probe() : null;
+        return probe != null ? probe : DbProbe.notConfigured();
     }
 
     private void reportStatus(String installedVersion, DeployResult lastResult) {
+        reportStatus(installedVersion, lastResult, probeDb(), null);
+    }
+
+    private void reportStatus(String installedVersion, DeployResult lastResult, DbProbe db, String pendingReason) {
         RuntimeState state = driver.detectState();
         boolean healthy = driver.healthCheck().healthy();
-        String dbVersion = databaseVersionReader.readDbVersion().orElse(null);
+        String dbVersion = db.isOk() ? db.dbVersion() : null;
 
         AgentStatusReport report = new AgentStatusReport(
                 Instant.now(),
@@ -525,22 +685,39 @@ public class AgentOrchestrator {
                 lastResult != null ? (lastResult.success() ? "SUCCESS" : "FAILURE") : null,
                 agentVersion,
                 dbVersion,
-                jdkProvisioner != null ? jdkProvisioner.installedVersion().orElse(null) : null
+                jdkProvisioner != null ? jdkProvisioner.installedVersion().orElse(null) : null,
+                db.status().name(),
+                pendingReason,
+                serverInfoCollector != null ? serverInfoCollector.collect() : null
         );
 
+        if (isOffline()) {
+            // Sem central: guarda localmente para 'wonderagent report export'
+            if (offlineStore != null) {
+                offlineStore.recordStatus(report);
+                if (lastResult != null) offlineStore.recordDeployResult(lastResult);
+            }
+            return;
+        }
+
         try {
-            centralClient.reportStatus(clientId, report);
+            centralClient.reportStatus(clientId(), report);
         } catch (Exception e) {
             log.warn("Falha ao reportar status ao servidor central: {}", e.getMessage());
         }
 
         if (lastResult != null && !lastResult.success()) {
             try {
-                centralClient.reportDeployResult(clientId, lastResult);
+                centralClient.reportDeployResult(clientId(), lastResult);
             } catch (Exception e) {
                 log.warn("Falha ao reportar resultado de deploy ao servidor central: {}", e.getMessage());
             }
         }
+    }
+
+    /** clientId atual — muda após o cadastro automático sem restart do serviço. */
+    String clientId() {
+        return identity != null ? identity.clientId() : clientId;
     }
 
     private Artifact toArtifact(DesiredState desired) {

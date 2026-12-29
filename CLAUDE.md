@@ -81,6 +81,12 @@ cli/command/  ← Entry point Picocli (WonderAgentCommand, Main)
 - `agent.poll-interval` como ISO 8601 duration (ex: `PT300S`) — `@Scheduled` não aceita concatenação de placeholder
 - Build Native Image validado no Linux: `mvn clean package -Pnative` → binário Linux funcional em ~45s
 
+- **Cadastro automático** (`core/identity/`): `EnrollmentService` faz `POST /api/v1/enroll` (header `X-Enroll-Key`) quando `client-id` está vazio/`CONFIGURE-ME` e há `AGENT_ENROLL_KEY`; grava `agent.client-id` no YAML e `AGENT_JWT_TOKEN` no `.env` e remove a chave. Chamado pelo `init` (falha sem rede = aviso), por `wonderagent enroll` e no início de cada poll enquanto pendente. `AgentIdentity` guarda clientId/token mutáveis (sem reiniciar o serviço) e é a fonte para `HttpCentralClient` e `AgentSelfUpdater`. `ServerInfoCollector` (hostname, IPs, SO, `MachineGuid`/`/etc/machine-id`, versões, `dbHost` sem credenciais) vai em todo status. `AgentConfigLocation.configDir` acha a pasta do YAML/.env em uso
+- `fetchDesiredState` retorna `Optional` — `204` do central = instalação sem versão definida (ciclo com sucesso, só reporta status)
+- **Instalador com acesso embutido**: `build-installer.ps1` lê `installer-secrets.ps1` (gitignored) ou `WONDER_INSTALLER_*` e passa `/DCentralUrl /DEnrollKey /DRepoUrl /DRepoUser /DRepoPassword` ao ISCC; páginas de nome da instalação, conectividade (offline / avançado) e pacote offline. Segredos só por variável de ambiente (`INIT_ENROLL_KEY`, `INIT_REPO_PASSWORD`)
+- **Instalação parcial** (`core/db/`): `DatabaseVersionReader.probe()` → `DbProbe` (`NOT_CONFIGURED`/`UNREACHABLE`/`NO_VERSION`/`OK`, timeout 10s). Com `agent.deploy.require-db=true` (padrão) o poll provisiona e baixa, mas retém o deploy com `pendingReason=AGUARDANDO_BANCO` (sucesso, sem deploy-result). `DatabaseConfigService` grava/testa credenciais (painel `/api/db*`, CLI `db-config`/`db-check`) e propaga ao WildFly
+- **Modo offline** (`agent.mode=offline`, `core/offline/`): pacote `wonder-bundle-*.zip` (`model/bundle/BundleManifest`, SHA-256 por arquivo, manifesto validado antes de tocar no cache). `BundleImporter` copia para `download.temp-dir` com os nomes do modo online e grava `{agent.home}/offline/desired-state.json`; o poll usa `applyFromCache` e o mesmo pipeline/gate do banco; `OfflineStore` guarda status e últimos 200 deploys para `report export`. `BundleCreator` (`bundle create`) monta pacotes a partir do Reposilite. Painel: upload `/api/bundle/import`, `/api/offline/report`. Formato compartilhado com o dashboard do wonder-central — documentado em `docs/api/central-api.md` e `docs/operations/offline.md`
+
 ### Pendente / TODOs principais
 - `QuarkusDriver`: placeholder documentado em `docs/drivers/quarkus-driver.md`
 - `ProxyDriver`: placeholder documentado em `docs/drivers/proxy-driver.md`
@@ -90,7 +96,8 @@ cli/command/  ← Entry point Picocli (WonderAgentCommand, Main)
 - `detectState()` nunca lança exceção e nunca tem efeitos colaterais
 - Nenhuma ação de deploy ocorre sem `StateMachine.detectAndRecover()` prévio
 - Versão instalada é persistida em `.wonder-version` no diretório de deploy
-- Toda comunicação com o servidor central usa `Authorization: Bearer <jwt-token>`
+- Toda comunicação com o servidor central usa `Authorization: Bearer <jwt-token>` (exceto `/api/v1/enroll`, por `X-Enroll-Key`)
+- Mudanças de contrato (DTOs de status/cadastro, pacote offline, relatório) são feitas junto no wonder-central, que espelha os records
 - Logs em `C:\ProgramData\WonderAgent\logs\agent.log`
 - Configuração em `C:\ProgramData\WonderAgent\application.yaml`
 

@@ -5,6 +5,25 @@
   #define AppVersion "1.0.0-SNAPSHOT"
 #endif
 
+; Acesso embutido (opcional): definidos pelo build-installer.ps1 a partir de installer-secrets.ps1.
+; Com EnrollKey definido, o tecnico nao digita Client ID, token nem credenciais do Reposilite:
+; o agente se cadastra sozinho no servidor central. Valores ja escapados para string Pascal ('' para ').
+#ifndef CentralUrl
+  #define CentralUrl ""
+#endif
+#ifndef EnrollKey
+  #define EnrollKey ""
+#endif
+#ifndef RepoUrl
+  #define RepoUrl ""
+#endif
+#ifndef RepoUser
+  #define RepoUser ""
+#endif
+#ifndef RepoPassword
+  #define RepoPassword ""
+#endif
+
 #define AppName "WonderAgent"
 #define AppPublisher "Wonder Sistemas"
 #define AppExeName "wonderagent.exe"
@@ -59,6 +78,9 @@ Filename: "{app}\wonderagent.exe"; Parameters: "uninstall --work-dir ""{app}""";
 
 [Code]
 var
+  NamePage: TInputQueryWizardPage;
+  ModePage: TInputOptionWizardPage;
+  BundlePage: TInputFileWizardPage;
   CentralPage: TInputQueryWizardPage;
   RepoPage: TInputQueryWizardPage;
   DbPage: TInputQueryWizardPage;
@@ -95,6 +117,29 @@ end;
 function QuoteArg(S: string): string;
 begin
   Result := '"' + S + '"';
+end;
+
+{ Client ID ainda nao definido = cadastro automatico }
+function IsBlankClientId(const S: string): Boolean;
+begin
+  Result := (Trim(S) = '') or (CompareText(Trim(S), 'CONFIGURE-ME') = 0);
+end;
+
+{ Instalador gerado com acesso embutido (chave de cadastro + Reposilite) }
+function HasEmbeddedAccess: Boolean;
+begin
+  Result := '{#EnrollKey}' <> '';
+end;
+
+function IsOfflineMode: Boolean;
+begin
+  Result := ModePage.Values[0];
+end;
+
+{ Paginas manuais de Servidor Central / Reposilite: sempre sem acesso embutido; com ele, so no modo avancado }
+function IsManualConfig: Boolean;
+begin
+  Result := (not HasEmbeddedAccess) or ModePage.Values[1];
 end;
 
 function IsUiEnabled: Boolean;
@@ -194,7 +239,9 @@ begin
   DefaultsLoadedFor := AppDir;
 
   CentralPage.Values[0] := GetPreviousData('ClientId',
-    ReadExistingYamlPath(DefaultYaml, 'agent.client-id', 'CONFIGURE-ME'));
+    ReadExistingYamlPath(DefaultYaml, 'agent.client-id', ''));
+  if IsBlankClientId(CentralPage.Values[0]) then
+    CentralPage.Values[0] := '';
   CentralPage.Values[1] := GetPreviousData('CentralUrl',
     ReadExistingYamlPath(DefaultYaml, 'agent.central-url', 'https://deploy.wonder.com.br'));
   CentralPage.Values[3] := GetPreviousData('PollInterval',
@@ -236,19 +283,67 @@ begin
   Result := GetPreviousData('ServiceAccountMode', '');
 end;
 
+function CentralPageDescription: string;
+begin
+  Result := 'Deixe o Client ID vazio para o agente se cadastrar sozinho no servidor central';
+  if HasEmbeddedAccess then
+    Result := Result + ' (chave de cadastro embutida neste instalador).'
+  else
+    Result := Result + ' usando a chave de cadastro (ultimo campo).';
+  Result := Result + ' Cadastro manual: informe Client ID e Token JWT do dashboard. ' +
+    'Em atualizacoes, deixe o Token JWT em branco para manter o valor atual do .env.';
+end;
+
 procedure InitializeWizard;
 var
   InitialDir: string;
 begin
+  // Pagina 0a: Identificacao (nome no servidor central)
+  NamePage := CreateInputQueryPage(wpSelectDir,
+    'Identificacao da Instalacao',
+    'Como esta instalacao aparecera no painel da Wonder.',
+    'Use o nome do cliente e o ambiente (ex: Cliente X - Producao). Pode ser alterado depois no servidor central. ' +
+    'Vazio usa o nome do computador.');
+  NamePage.Add('Nome desta instalacao:', False);
+  NamePage.Values[0] := ExpandConstant('{param:DisplayName|}');
+  if NamePage.Values[0] = '' then
+    NamePage.Values[0] := GetPreviousData('DisplayName', '');
+
+  // Pagina 0b: Conectividade
+  ModePage := CreateInputOptionPage(NamePage.ID,
+    'Conectividade',
+    'Como este servidor acessa a Wonder.',
+    'No modo offline o agente nao acessa o servidor central nem o Reposilite: as atualizacoes chegam por pacote ' +
+    '(gerado no servidor central) copiado manualmente e importado pelo painel local ou por "wonderagent bundle import".',
+    False, False);
+  ModePage.Add('Servidor sem acesso a rede da Wonder (modo offline - atualizacoes por pacote)');
+  if HasEmbeddedAccess then
+    ModePage.Add('Configurar manualmente servidor central e Reposilite (avancado)');
+  ModePage.Values[0] := StrToBoolDef(GetPreviousData('OfflineMode', 'false'), False);
+  if HasEmbeddedAccess then
+    ModePage.Values[1] := StrToBoolDef(GetPreviousData('AdvancedConfig', 'false'), False);
+
+  // Pagina 0c: Pacote offline (so no modo offline; opcional)
+  BundlePage := CreateInputFilePage(ModePage.ID,
+    'Pacote Offline (Opcional)',
+    'Pacote wonder-bundle-*.zip gerado no servidor central ("Baixar pacote offline").',
+    'Se ja tiver o pacote neste servidor, selecione-o: ele e importado ao final da instalacao e aplicado ' +
+    '(JDK, WildFly e WAR) no primeiro ciclo do servico. Deixe em branco para importar depois pelo painel local ' +
+    'ou por "wonderagent bundle import <arquivo> --apply".');
+  BundlePage.Add('Arquivo do pacote:', 'Pacotes WonderAgent (*.zip)|*.zip|Todos os arquivos|*.*', '.zip');
+  BundlePage.Values[0] := ExpandConstant('{param:Bundle|}');
+
   // Pagina 1: Servidor Central
-  CentralPage := CreateInputQueryPage(wpSelectDir,
+  CentralPage := CreateInputQueryPage(BundlePage.ID,
     'Servidor Central Wonder',
     'Informe os dados de identificacao desta instalacao.',
-    'O Client ID e o Token JWT sao fornecidos pela Wonder no onboarding. Em atualizacoes, deixe o Token JWT em branco para manter o valor atual do .env.');
-  CentralPage.Add('Client ID (ex: cliente-abc-prod-01):', False);
+    CentralPageDescription);
+  CentralPage.Add('Client ID (vazio = cadastro automatico):', False);
   CentralPage.Add('URL do Servidor Central:', False);
-  CentralPage.Add('Token JWT do Agente:', True);
+  CentralPage.Add('Token JWT do Agente (so com Client ID informado):', True);
   CentralPage.Add('Intervalo de Poll (ISO-8601):', False);
+  if not HasEmbeddedAccess then
+    CentralPage.Add('Chave de cadastro automatico (WONDER_ENROLLMENT_KEYS do central):', True);
   CentralPage.Values[2] := '';
 
   // Pagina 2: Repositorio e WildFly
@@ -326,7 +421,11 @@ end;
 function ShouldSkipPage(PageID: Integer): Boolean;
 begin
   Result := False;
-  if PageID = AccountPage.ID then
+  if PageID = BundlePage.ID then
+    Result := not IsOfflineMode
+  else if (PageID = CentralPage.ID) or (PageID = RepoPage.ID) then
+    Result := IsOfflineMode or not IsManualConfig
+  else if PageID = AccountPage.ID then
     Result := not OptionsPage.Values[0]
   else if PageID = AccountCredPage.ID then
     Result := not IsUserAccountSelected;
@@ -334,6 +433,10 @@ end;
 
 procedure RegisterPreviousData(PreviousDataKey: Integer);
 begin
+  SetPreviousData(PreviousDataKey, 'DisplayName', Trim(NamePage.Values[0]));
+  SetPreviousData(PreviousDataKey, 'OfflineMode', BoolToStrLower(IsOfflineMode));
+  if HasEmbeddedAccess then
+    SetPreviousData(PreviousDataKey, 'AdvancedConfig', BoolToStrLower(ModePage.Values[1]));
   SetPreviousData(PreviousDataKey, 'ClientId', Trim(CentralPage.Values[0]));
   SetPreviousData(PreviousDataKey, 'CentralUrl', Trim(CentralPage.Values[1]));
   SetPreviousData(PreviousDataKey, 'PollInterval', Trim(CentralPage.Values[3]));
@@ -442,11 +545,41 @@ begin
       'Continuar mesmo assim?', mbConfirmation, MB_YESNO) = IDYES;
 end;
 
+function EnvFileHasKey(const EnvPath, Key: string): Boolean;
+var
+  Lines: TArrayOfString;
+  I: Integer;
+begin
+  Result := False;
+  if not LoadStringsFromFile(EnvPath, Lines) then Exit;
+  for I := 0 to GetArrayLength(Lines) - 1 do
+    if Pos(Key + '=', Trim(Lines[I])) = 1 then
+    begin
+      Result := True;
+      Exit;
+    end;
+end;
+
+{ Chave de cadastro efetiva: embutida no build ou digitada na pagina do Servidor Central }
+function EffectiveEnrollKey: string;
+begin
+  if HasEmbeddedAccess then
+    Result := '{#EnrollKey}'
+  else
+    Result := Trim(CentralPage.Values[4]);
+end;
+
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
   Dir, Account: string;
 begin
   Result := True;
+  if (CurPageID = BundlePage.ID) and (Trim(BundlePage.Values[0]) <> '') and not FileExists(Trim(BundlePage.Values[0])) then
+  begin
+    MsgBox('Arquivo do pacote nao encontrado: ' + Trim(BundlePage.Values[0]), mbError, MB_OK);
+    Result := False;
+    Exit;
+  end;
   if CurPageID = wpSelectDir then
   begin
     Dir := RemoveBackslashUnlessRoot(WizardDirValue);
@@ -504,14 +637,26 @@ begin
   end
   else if CurPageID = CentralPage.ID then
   begin
-    if Trim(CentralPage.Values[0]) = '' then
-    begin
-      MsgBox('Informe o Client ID da instalacao.', mbError, MB_OK);
-      Result := False;
-    end
-    else if Trim(CentralPage.Values[1]) = '' then
+    if Trim(CentralPage.Values[1]) = '' then
     begin
       MsgBox('Informe a URL do Servidor Central.', mbError, MB_OK);
+      Result := False;
+    end
+    else if IsBlankClientId(CentralPage.Values[0]) then
+    begin
+      // Cadastro automatico: precisa da chave (embutida ou digitada)
+      if EffectiveEnrollKey = '' then
+      begin
+        MsgBox('Informe a chave de cadastro automatico, ou o Client ID e o Token JWT da instalacao (cadastro manual).',
+          mbError, MB_OK);
+        Result := False;
+      end;
+    end
+    else if (CentralPage.Values[2] = '') and
+            not EnvFileHasKey(AddBackslash(WizardDirValue) + '.env', 'AGENT_JWT_TOKEN') then
+    begin
+      MsgBox('Informe o Token JWT da instalacao ' + Trim(CentralPage.Values[0]) +
+        ' (ou deixe o Client ID vazio para cadastro automatico).', mbError, MB_OK);
       Result := False;
     end;
   end;
@@ -642,7 +787,7 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  ExePath, AppDir, InitParams, InstallParams: string;
+  ExePath, AppDir, InitParams, InstallParams, BundleParams: string;
   EffectiveWildflySvc: Boolean;
   Principals: TArrayOfString;
   ResultCode, I: Integer;
@@ -654,18 +799,46 @@ begin
     EffectiveWildflySvc := IsEffectiveWildflyService;
 
     // Passa segredos via variaveis de ambiente (nao via linha de comando)
-    SetEnvironmentVariableW('INIT_JWT_TOKEN', CentralPage.Values[2]);
-    SetEnvironmentVariableW('INIT_REPO_PASSWORD', RepoPage.Values[2]);
     SetEnvironmentVariableW('INIT_DB_PASSWORD', DbPage.Values[2]);
+    SetEnvironmentVariableW('INIT_ENROLL_KEY', EffectiveEnrollKey);
 
-    InitParams := 'init --non-interactive' +
-      ' --dir ' + QuoteArg(AppDir) +
-      ' --client-id ' + QuoteArg(Trim(CentralPage.Values[0])) +
-      ' --central-url ' + QuoteArg(Trim(CentralPage.Values[1])) +
-      ' --poll-interval ' + QuoteArg(Trim(CentralPage.Values[3])) +
-      ' --repo-url ' + QuoteArg(Trim(RepoPage.Values[0])) +
-      ' --repo-user ' + QuoteArg(Trim(RepoPage.Values[1])) +
-      ' --artifact-name ' + QuoteArg(Trim(RepoPage.Values[3])) +
+    InitParams := 'init --non-interactive' + ' --dir ' + QuoteArg(AppDir);
+
+    if IsManualConfig and not IsOfflineMode then
+    begin
+      SetEnvironmentVariableW('INIT_JWT_TOKEN', CentralPage.Values[2]);
+      SetEnvironmentVariableW('INIT_REPO_PASSWORD', RepoPage.Values[2]);
+      // Client ID vazio/CONFIGURE-ME = cadastro automatico pela chave (embutida ou digitada)
+      if not IsBlankClientId(CentralPage.Values[0]) then
+        InitParams := InitParams + ' --client-id ' + QuoteArg(Trim(CentralPage.Values[0]));
+      InitParams := InitParams +
+        ' --central-url ' + QuoteArg(Trim(CentralPage.Values[1])) +
+        ' --poll-interval ' + QuoteArg(Trim(CentralPage.Values[3])) +
+        ' --repo-url ' + QuoteArg(Trim(RepoPage.Values[0])) +
+        ' --repo-user ' + QuoteArg(Trim(RepoPage.Values[1])) +
+        ' --artifact-name ' + QuoteArg(Trim(RepoPage.Values[3]));
+    end
+    else if HasEmbeddedAccess then
+    begin
+      // Acesso embutido no build: tecnico nao digita credenciais
+      SetEnvironmentVariableW('INIT_JWT_TOKEN', '');
+      SetEnvironmentVariableW('INIT_REPO_PASSWORD', '{#RepoPassword}');
+      if '{#CentralUrl}' <> '' then
+        InitParams := InitParams + ' --central-url ' + QuoteArg('{#CentralUrl}');
+      if '{#RepoUrl}' <> '' then
+        InitParams := InitParams + ' --repo-url ' + QuoteArg('{#RepoUrl}');
+      if '{#RepoUser}' <> '' then
+        InitParams := InitParams + ' --repo-user ' + QuoteArg('{#RepoUser}');
+    end;
+
+    if Trim(NamePage.Values[0]) <> '' then
+      InitParams := InitParams + ' --display-name ' + QuoteArg(Trim(NamePage.Values[0]));
+    if IsOfflineMode then
+      InitParams := InitParams + ' --mode offline'
+    else
+      InitParams := InitParams + ' --mode online';
+
+    InitParams := InitParams +
       ' --service-mode=' + BoolToStrLower(EffectiveWildflySvc) +
       ' --ui-enabled=' + BoolToStrLower(OptionsPage.Values[2]) +
       ' --self-update=' + BoolToStrLower(OptionsPage.Values[3]);
@@ -691,6 +864,27 @@ begin
     SetEnvironmentVariableW('INIT_JWT_TOKEN', '');
     SetEnvironmentVariableW('INIT_REPO_PASSWORD', '');
     SetEnvironmentVariableW('INIT_DB_PASSWORD', '');
+    SetEnvironmentVariableW('INIT_ENROLL_KEY', '');
+
+    // Cadastro sem rede (pre-instalacao) nao e erro: o servico tenta de novo a cada ciclo
+    if (EffectiveEnrollKey <> '') and not IsOfflineMode and not WizardSilent and EnvFileHasKey(AppDir + '\.env', 'AGENT_ENROLL_KEY') then
+      MsgBox('O cadastro no servidor central ficou pendente (sem acesso ao servidor central agora). ' +
+        'O servico WonderAgent tentara novamente a cada ciclo; a instalacao pode seguir normalmente.',
+        mbInformation, MB_OK);
+
+    // Pacote offline: importa agora; com o servico, o primeiro ciclo aplica (sem travar o instalador).
+    // Sem servico, aplica ja (--apply). Falha de importacao nao aborta a instalacao.
+    if IsOfflineMode and (Trim(BundlePage.Values[0]) <> '') then
+    begin
+      BundleParams := 'bundle import ' + QuoteArg(Trim(BundlePage.Values[0]));
+      if not OptionsPage.Values[0] then
+        BundleParams := BundleParams + ' --apply';
+      WizardForm.StatusLabel.Caption := 'Importando pacote offline...';
+      if not Exec(ExePath, BundleParams, AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+        MsgBox('Aviso: o pacote offline nao foi importado (codigo ' + IntToStr(ResultCode) + '). ' +
+          'Importe depois pelo painel local ou por "wonderagent bundle import <arquivo> --apply"; detalhes em ' +
+          AppDir + '\logs\agent.log.', mbError, MB_OK);
+    end;
 
     if OptionsPage.Values[0] then
     begin

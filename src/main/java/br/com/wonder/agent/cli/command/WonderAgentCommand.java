@@ -1,7 +1,15 @@
 package br.com.wonder.agent.cli.command;
 
 import br.com.wonder.agent.core.config.AgentConfigInitializer;
+import br.com.wonder.agent.core.db.DatabaseConfigService;
 import br.com.wonder.agent.core.db.DatabaseVersionReader;
+import br.com.wonder.agent.core.db.DbProbe;
+import br.com.wonder.agent.core.identity.AgentConfigLocation;
+import br.com.wonder.agent.core.identity.AgentIdentity;
+import br.com.wonder.agent.core.identity.EnrollmentService;
+import br.com.wonder.agent.core.offline.BundleCreator;
+import br.com.wonder.agent.core.offline.BundleImporter;
+import br.com.wonder.agent.core.offline.OfflineStore;
 import br.com.wonder.agent.core.poll.AgentOrchestrator;
 import br.com.wonder.agent.core.provision.JdkProvisioner;
 import br.com.wonder.agent.core.provision.WildflyProvisioner;
@@ -61,6 +69,11 @@ import java.util.concurrent.CountDownLatch;
         WonderAgentCommand.SelfUpdateCommand.class,
         WonderAgentCommand.ConfigCommand.class,
         WonderAgentCommand.DbVersionCommand.class,
+        WonderAgentCommand.EnrollCommand.class,
+        WonderAgentCommand.DbCheckCommand.class,
+        WonderAgentCommand.DbConfigCommand.class,
+        WonderAgentCommand.BundleCommand.class,
+        WonderAgentCommand.ReportCommand.class,
         WonderAgentCommand.DownloadServerCommand.class,
         WonderAgentCommand.ApplyServerCommand.class,
         WonderAgentCommand.ProvisionarCommand.class,
@@ -357,6 +370,22 @@ public class WonderAgentCommand implements Runnable {
         @Option(names = "--self-update", description = "Habilitar auto-update do agente (true/false)")
         Boolean selfUpdateEnabled;
 
+        @Inject EnrollmentService enrollmentService;
+
+        @Option(names = "--enroll-key",
+                description = "Chave de cadastro automático no servidor central (ou variável INIT_ENROLL_KEY). "
+                        + "Usada só se a instalação ainda não tiver clientId/token.")
+        String enrollKey;
+
+        @Option(names = "--display-name", description = "Nome sugerido para a instalação no cadastro automático (padrão: hostname)")
+        String displayName;
+
+        @Option(names = "--mode", description = "online (padrão) ou offline (sem acesso ao servidor central)")
+        String mode;
+
+        @Option(names = "--no-enroll", description = "Grava a chave de cadastro sem tentar cadastrar agora (o serviço tenta no próximo poll)")
+        boolean noEnroll;
+
         @Override
         public Integer call() {
             try {
@@ -453,16 +482,73 @@ public class WonderAgentCommand implements Runnable {
                         selfUpdateEnabled
                 );
 
+                Path dirPath = Path.of(targetDir).toAbsolutePath().normalize();
+                boolean alreadyEnrolled = isEnrolled(dirPath, resolvedJwt);
+
                 var result = initializer.writeConfiguration(params, aclPrincipals);
                 System.out.println("Configuração criada com sucesso:");
                 System.out.println("  application.yaml: " + result.yamlPath());
                 System.out.println("  .env:             " + result.envPath());
+
+                String resolvedMode = normalizeMode(mode);
+                String resolvedKey = firstNonBlank(enrollKey, System.getenv("INIT_ENROLL_KEY"));
+                var extraEnv = new java.util.LinkedHashMap<String, String>();
+                if (resolvedMode != null) extraEnv.put("AGENT_MODE", resolvedMode);
+                if (displayName != null && !displayName.isBlank()) extraEnv.put("AGENT_DISPLAY_NAME", displayName.strip());
+                boolean pendingEnroll = resolvedKey != null && !alreadyEnrolled;
+                if (pendingEnroll) extraEnv.put(EnrollmentService.ENV_ENROLL_KEY, resolvedKey);
+                if (!extraEnv.isEmpty()) {
+                    initializer.updateEnvFile(result.envPath(), extraEnv, java.util.Set.of());
+                }
+
+                if (pendingEnroll && !noEnroll && !"offline".equals(resolvedMode)) {
+                    String url = AgentConfigInitializer.readYamlValue(result.yamlPath(), "agent", "central-url")
+                            .filter(u -> !u.contains("${"))
+                            .orElse(firstNonBlank(centralUrl, AgentConfigInitializer.DEFAULT_CENTRAL_URL));
+                    try {
+                        var resp = enrollmentService.enroll(url, resolvedKey, displayName, dirPath, System.out::println);
+                        System.out.println("Cadastrado no servidor central: " + resp.name() + " (clientId " + resp.clientId() + ")");
+                    } catch (Exception e) {
+                        // Não é erro de instalação: pré-instalação sem rede ou central fora do ar
+                        System.out.println("AVISO: cadastro no servidor central pendente (" + e.getMessage()
+                                + "). O serviço tentará novamente a cada ciclo de poll.");
+                        log.warn("Cadastro automático pendente no init: {}", e.getMessage());
+                    }
+                } else if (pendingEnroll) {
+                    System.out.println("Chave de cadastro gravada — o serviço fará o cadastro no próximo poll.");
+                }
                 return ExitCode.OK;
             } catch (Exception e) {
                 System.err.println("ERRO ao gerar configuração: " + e.getMessage());
                 log.error("Falha no comando init", e);
                 return ExitCode.SOFTWARE;
             }
+        }
+
+        /** Já há clientId real no YAML e token (informado agora ou presente no .env). */
+        private static boolean isEnrolled(Path dir, String tokenFromArgs) {
+            String id = AgentConfigInitializer.readYamlValue(dir.resolve("application.yaml"), "agent", "client-id").orElse("");
+            if (id.isBlank() || AgentIdentity.UNCONFIGURED_CLIENT_ID.equalsIgnoreCase(id) || id.contains("${")) {
+                return false;
+            }
+            if (tokenFromArgs != null && !tokenFromArgs.isBlank()) return true;
+            try {
+                Path env = dir.resolve(".env");
+                return Files.isRegularFile(env) && Files.readAllLines(env).stream()
+                        .anyMatch(l -> l.startsWith(EnrollmentService.ENV_JWT_TOKEN + "=")
+                                && l.length() > EnrollmentService.ENV_JWT_TOKEN.length() + 1);
+            } catch (IOException e) {
+                return false;
+            }
+        }
+
+        static String normalizeMode(String mode) {
+            if (mode == null || mode.isBlank()) return null;
+            String m = mode.strip().toLowerCase(java.util.Locale.ROOT);
+            if (!m.equals("online") && !m.equals("offline")) {
+                throw new IllegalArgumentException("--mode deve ser online ou offline: " + mode);
+            }
+            return m;
         }
 
         private static String prompt(BufferedReader reader, String label, String defaultValue) throws IOException {
@@ -786,6 +872,146 @@ public class WonderAgentCommand implements Runnable {
 
     @Unremovable
     @Dependent
+    @Command(name = "db-check", mixinStandardHelpOptions = true,
+             description = "Verifica a conexão com o banco Oracle configurado (DB_URL/DB_USERNAME/DB_PASSWORD)")
+    static class DbCheckCommand implements Callable<Integer> {
+        @Inject DatabaseConfigService databaseConfigService;
+
+        @Override
+        public Integer call() {
+            DbProbe probe = databaseConfigService.current();
+            System.out.println("Banco: " + probe.describe());
+            return probe.isOk() ? ExitCode.OK : ExitCode.SOFTWARE;
+        }
+    }
+
+    @Unremovable
+    @Dependent
+    @Command(name = "db-config", mixinStandardHelpOptions = true,
+             description = "Grava as credenciais do banco Oracle no .env do agente, propaga ao WildFly e reinicia-o se estiver rodando. "
+                     + "Usado em instalações parciais quando o banco definitivo só existe no cliente final.")
+    static class DbConfigCommand implements Callable<Integer> {
+        @Inject DatabaseConfigService databaseConfigService;
+        @Inject AgentOrchestrator orchestrator;
+
+        @Option(names = "--url", description = "JDBC URL (ex: jdbc:oracle:thin:@//servidor:1521/SERVICO)")
+        String url;
+
+        @Option(names = "--user", description = "Usuário Oracle")
+        String user;
+
+        @Option(names = "--password",
+                description = "Senha Oracle (prefira a variável INIT_DB_PASSWORD ou o prompt; vazio mantém a atual)")
+        String password;
+
+        @Option(names = "--clear", description = "Remove a configuração de banco (volta a instalação parcial)")
+        boolean clear;
+
+        @Option(names = "--no-restart", description = "Não reinicia o WildFly após gravar")
+        boolean noRestart;
+
+        @Option(names = "--test-only", description = "Só testa as credenciais informadas, sem gravar")
+        boolean testOnly;
+
+        @Override
+        public Integer call() {
+            if (!clear && (url == null || url.isBlank())) {
+                System.err.println("ERRO: informe --url (ou --clear para remover a configuração).");
+                return ExitCode.USAGE;
+            }
+            String pass = firstNonBlankStatic(password, System.getenv("INIT_DB_PASSWORD"));
+            if (pass == null && !clear && System.console() != null) {
+                char[] typed = System.console().readPassword("Senha Oracle (vazio mantém a atual): ");
+                pass = typed != null && typed.length > 0 ? new String(typed) : null;
+            }
+            if (testOnly) {
+                DbProbe probe = databaseConfigService.test(url, user, pass);
+                System.out.println("Banco: " + probe.describe());
+                return probe.isOk() ? ExitCode.OK : ExitCode.SOFTWARE;
+            }
+            final String finalPass = pass;
+            try {
+                return runExclusiveOrFail(orchestrator, () -> {
+                    DbProbe probe = databaseConfigService.save(clear ? null : url, clear ? null : user, finalPass,
+                            !noRestart, System.out::println);
+                    if (!clear && !probe.isOk()) {
+                        System.out.println("AVISO: credenciais gravadas, mas o banco não respondeu — o deploy segue retido até responder.");
+                    }
+                    return ExitCode.OK;
+                });
+            } catch (Exception e) {
+                System.err.println("ERRO: " + e.getMessage());
+                log.error("Falha no db-config", e);
+                return ExitCode.SOFTWARE;
+            }
+        }
+    }
+
+    @Unremovable
+    @Dependent
+    @Command(name = "enroll", mixinStandardHelpOptions = true,
+             description = "Cadastra esta instalação no servidor central usando a chave de cadastro e grava clientId/token")
+    static class EnrollCommand implements Callable<Integer> {
+        @Inject EnrollmentService enrollmentService;
+        @Inject AgentIdentity identity;
+
+        @ConfigProperty(name = "agent.central-url", defaultValue = AgentConfigInitializer.DEFAULT_CENTRAL_URL)
+        String centralUrl;
+
+        @ConfigProperty(name = "agent.enroll-key")
+        Optional<String> configuredKey;
+
+        @ConfigProperty(name = "agent.display-name")
+        Optional<String> configuredName;
+
+        @ConfigProperty(name = "agent.home", defaultValue = "wonderagent-data")
+        String agentHome;
+
+        @Option(names = "--key", description = "Chave de cadastro (padrão: AGENT_ENROLL_KEY do .env ou variável INIT_ENROLL_KEY)")
+        String key;
+
+        @Option(names = "--name", description = "Nome da instalação no central (padrão: AGENT_DISPLAY_NAME ou hostname)")
+        String name;
+
+        @Option(names = "--force", description = "Recadastra mesmo se já houver clientId/token (ex: VM clonada)")
+        boolean force;
+
+        @Override
+        public Integer call() {
+            if (identity.isEnrolled() && !force) {
+                System.out.println("Instalação já cadastrada (clientId " + identity.clientId() + "). Use --force para recadastrar.");
+                return ExitCode.OK;
+            }
+            String resolvedKey = firstNonBlankStatic(key, System.getenv("INIT_ENROLL_KEY"),
+                    configuredKey != null ? configuredKey.orElse(null) : null);
+            if (resolvedKey == null) {
+                System.err.println("ERRO: informe a chave de cadastro (--key, INIT_ENROLL_KEY ou AGENT_ENROLL_KEY no .env).");
+                return ExitCode.USAGE;
+            }
+            String resolvedName = firstNonBlankStatic(name, configuredName != null ? configuredName.orElse(null) : null);
+            try {
+                var resp = enrollmentService.enroll(centralUrl, resolvedKey, resolvedName,
+                        AgentConfigLocation.configDir(agentHome), System.out::println);
+                System.out.println("Cadastrado no servidor central: " + resp.name() + " (clientId " + resp.clientId() + ")");
+                System.out.println("Se o serviço WonderAgent estiver rodando, reinicie-o para usar as novas credenciais.");
+                return ExitCode.OK;
+            } catch (Exception e) {
+                System.err.println("ERRO no cadastro: " + e.getMessage());
+                log.error("Falha no enroll", e);
+                return ExitCode.SOFTWARE;
+            }
+        }
+    }
+
+    static String firstNonBlankStatic(String... values) {
+        for (String v : values) {
+            if (v != null && !v.isBlank()) return v.strip();
+        }
+        return null;
+    }
+
+    @Unremovable
+    @Dependent
     @Command(name = "db-version", mixinStandardHelpOptions = true,
              description = "Lê id_versaodb do banco Oracle e imprime na saída padrão")
     static class DbVersionCommand implements Runnable {
@@ -1037,6 +1263,166 @@ public class WonderAgentCommand implements Runnable {
             } catch (Exception e) {
                 System.err.println("ERRO ao iniciar WildFly: " + e.getMessage());
                 return ExitCode.SOFTWARE;
+            }
+        }
+    }
+
+    @Unremovable
+    @Dependent
+    @Command(name = "bundle", mixinStandardHelpOptions = true,
+             description = "Pacotes offline (WAR + WildFly + JDK) para servidores sem acesso à rede da Wonder",
+             subcommands = {BundleCommand.ImportCommand.class, BundleCommand.CreateCommand.class})
+    static class BundleCommand implements Runnable {
+        @Spec Model.CommandSpec spec;
+
+        @Override public void run() { spec.commandLine().usage(System.out); }
+
+        @Unremovable
+        @Dependent
+        @Command(name = "import", mixinStandardHelpOptions = true,
+                 description = "Valida (SHA-256) e importa um pacote offline para o cache; com --apply, aplica em seguida")
+        static class ImportCommand implements Callable<Integer> {
+            @Inject BundleImporter importer;
+            @Inject AgentOrchestrator orchestrator;
+
+            @Parameters(index = "0", description = "Arquivo wonder-bundle-*.zip")
+            Path bundle;
+
+            @Option(names = "--apply", description = "Executa o ciclo logo após importar (provisiona e deploya; modo offline)")
+            boolean apply;
+
+            @Override
+            public Integer call() {
+                try {
+                    int code = runExclusiveOrFail(orchestrator, () -> {
+                        importer.importBundle(bundle, System.out::println);
+                        return ExitCode.OK;
+                    });
+                    if (code != ExitCode.OK || !apply) {
+                        if (code == ExitCode.OK && !orchestrator.isOffline()) {
+                            System.out.println("Agente em modo online: o pacote só pré-carrega o cache; o servidor central continua definindo a versão.");
+                        }
+                        return code;
+                    }
+                    if (!orchestrator.isOffline()) {
+                        System.out.println("Agente em modo online (AGENT_MODE=online): --apply ignorado — o próximo poll usa o servidor central.");
+                        return ExitCode.OK;
+                    }
+                    return switch (orchestrator.pollNowWithOutcome(System.out::println)) {
+                        case SUCCESS -> ExitCode.OK;
+                        case FAILURE, BUSY -> ExitCode.SOFTWARE;
+                    };
+                } catch (Exception e) {
+                    System.err.println("ERRO: " + e.getMessage());
+                    if (e instanceof br.com.wonder.agent.core.offline.BundleImporter.BundleException) {
+                        log.warn("Pacote offline rejeitado: {}", e.getMessage()); // erro esperado, sem stack trace
+                    } else {
+                        log.error("Falha no bundle import", e);
+                    }
+                    return ExitCode.SOFTWARE;
+                }
+            }
+        }
+
+        @Unremovable
+        @Dependent
+        @Command(name = "create", mixinStandardHelpOptions = true,
+                 description = "Gera um pacote offline baixando do Reposilite (rode numa máquina com acesso)")
+        static class CreateCommand implements Callable<Integer> {
+            @Inject BundleCreator creator;
+
+            @Option(names = "--artifact-id", description = "Artefato do WAR (padrão: wnfe-war)", defaultValue = "wnfe-war")
+            String artifactId;
+
+            @Option(names = "--war-version", description = "Versão do WAR")
+            String warVersion;
+
+            @Option(names = "--db-version", description = "Resolve o último patch do WAR para esta versão de banco (2.<db>.x)")
+            String dbVersion;
+
+            @Option(names = "--wildfly-version", description = "Versão do wildfly-provisioning a incluir")
+            String wildflyVersion;
+
+            @Option(names = "--jdk-version", description = "Versão do JDK (GraalVM) a incluir")
+            String jdkVersion;
+
+            @Option(names = "--jdk-platform", description = "Plataforma do JDK: windows-x64 (padrão) ou linux-x64",
+                    defaultValue = "windows-x64")
+            String jdkPlatform;
+
+            @Option(names = "--client-id", description = "Instalação de destino (só informativo — o importador avisa se divergir)")
+            String clientId;
+
+            @Option(names = "--name", description = "Nome da instalação de destino (usado no nome do arquivo)")
+            String name;
+
+            @Option(names = {"-o", "--out"}, description = "Arquivo de saída (padrão: wonder-bundle-<nome>-<versão>-<data>.zip)")
+            Path out;
+
+            @Override
+            public Integer call() {
+                try {
+                    Path result = creator.create(new BundleCreator.CreateRequest(artifactId, warVersion, dbVersion,
+                            wildflyVersion, jdkVersion, jdkPlatform, clientId, name, out), System.out::println);
+                    System.out.println("Copie " + result.toAbsolutePath() + " para o servidor e importe pelo painel local "
+                            + "ou com: wonderagent bundle import <arquivo> --apply");
+                    return ExitCode.OK;
+                } catch (IllegalArgumentException e) {
+                    System.err.println("ERRO: " + e.getMessage());
+                    return ExitCode.USAGE;
+                } catch (Exception e) {
+                    System.err.println("ERRO: " + e.getMessage());
+                    log.error("Falha no bundle create", e);
+                    return ExitCode.SOFTWARE;
+                }
+            }
+        }
+    }
+
+    @Unremovable
+    @Dependent
+    @Command(name = "report", mixinStandardHelpOptions = true,
+             description = "Relatórios do modo offline", subcommands = ReportCommand.ExportCommand.class)
+    static class ReportCommand implements Runnable {
+        @Spec Model.CommandSpec spec;
+
+        @Override public void run() { spec.commandLine().usage(System.out); }
+
+        @Unremovable
+        @Dependent
+        @Command(name = "export", mixinStandardHelpOptions = true,
+                 description = "Exporta status e histórico de deploys (JSON) para importar no dashboard do servidor central")
+        static class ExportCommand implements Callable<Integer> {
+            @Inject OfflineStore store;
+            @Inject AgentIdentity identity;
+
+            @ConfigProperty(name = "agent.version", defaultValue = "1.0.0-SNAPSHOT")
+            String agentVersion;
+
+            @Option(names = {"-o", "--out"}, description = "Arquivo de saída (padrão: wonder-report-<data>.json; '-' = stdout)")
+            String out;
+
+            @Override
+            public Integer call() {
+                try {
+                    String clientId = identity.isEnrolled() ? identity.clientId()
+                            : store.loadDesiredState().map(d -> d.manifest().clientId()).orElse(identity.clientId());
+                    var report = store.buildReport(clientId, agentVersion);
+                    byte[] json = OfflineStore.MAPPER.writerWithDefaultPrettyPrinter().writeValueAsBytes(report);
+                    if ("-".equals(out)) {
+                        System.out.write(json);
+                        System.out.println();
+                        return ExitCode.OK;
+                    }
+                    Path target = Path.of(out != null ? out : "wonder-report-" + java.time.LocalDate.now() + ".json");
+                    Files.write(target, json);
+                    System.out.println("Relatório gravado em " + target.toAbsolutePath()
+                            + " — importe no detalhe da instalação no servidor central.");
+                    return ExitCode.OK;
+                } catch (Exception e) {
+                    System.err.println("ERRO: " + e.getMessage());
+                    return ExitCode.SOFTWARE;
+                }
             }
         }
     }

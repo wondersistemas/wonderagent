@@ -17,5 +17,23 @@ public record AgentStatusReport(
     String lastDeployResult,    // "SUCCESS", "FAILURE", null se nunca deployou
     String agentVersion,
     String dbVersion,           // id_versaodb de gerenciador; null se banco não configurado
-    String jdkVersion           // versão do JDK provisionado pelo agente; null se não gerenciado
-) {}
+    String jdkVersion,          // versão do JDK provisionado pelo agente; null se não gerenciado
+    String dbStatus,            // NOT_CONFIGURED | UNREACHABLE | NO_VERSION | OK
+    String pendingReason,       // ex: AGUARDANDO_BANCO — deploy retido sem ser falha; null se nada pendente
+    ServerInfo serverInfo
+) {
+    /** Construtor de compatibilidade sem status do banco, pendência e dados do servidor. */
+    public AgentStatusReport(
+            Instant reportedAt,
+            RuntimeState runtimeState,
+            String installedVersion,
+            boolean healthy,
+            Instant lastDeployAt,
+            String lastDeployResult,
+            String agentVersion,
+            String dbVersion,
+            String jdkVersion) {
+        this(reportedAt, runtimeState, installedVersion, healthy, lastDeployAt, lastDeployResult,
+                agentVersion, dbVersion, jdkVersion, null, null, null);
+    }
+}

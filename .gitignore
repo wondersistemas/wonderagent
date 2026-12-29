@@ -24,3 +24,6 @@ wonderagent-data/
 # Artefatos gerados pelo build do instalador Windows
 packaging/windows/dist/
 packaging/windows/output/
+
+# Acesso embutido no instalador (chave de cadastro e senha do Reposilite)
+packaging/windows/installer-secrets.ps1

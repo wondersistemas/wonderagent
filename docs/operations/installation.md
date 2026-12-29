@@ -7,6 +7,9 @@
 - Acesso HTTP ao Reposilite interno (porta 8082) para download de artefatos
 - Permissão de Administrador para instalar serviço Windows
 
+> Sem rede para o central/Reposilite ou sem banco no momento da instalação: ver
+> [offline.md](offline.md) (modo offline por pacote e instalação parcial / pré-instalação na Wonder).
+
 > **WildFly**: não precisa ser instalado manualmente. Se o servidor central configurar
 > `wildflyVersion` no desired-state, o agente baixa e instala o WildFly provisionado
 > automaticamente no primeiro ciclo de poll.
@@ -20,12 +23,29 @@
 
 ## Opção recomendada — Instalador Windows (Inno Setup + WinSW)
 
-Execute `WonderAgent-Setup-<versao>.exe` como Administrador. O assistente gráfico:
+Execute `WonderAgent-Setup-<versao>.exe` como Administrador.
+
+O instalador de distribuição interna é gerado com **acesso embutido** (URL do central, chave de
+cadastro e acesso somente-leitura ao Reposilite — ver
+[packaging/windows/README.md](../../packaging/windows/README.md)): o técnico não digita
+credenciais e a instalação se **cadastra sozinha** no central, já ativa, aparecendo no dashboard
+com hostname, IPs, SO e versões. Basta definir a versão desejada no central (ou deixar "seguir a
+versão do banco"). Não é mais preciso criar a instalação no dashboard e copiar o token.
+
+O assistente gráfico:
 1. Pergunta a **pasta de instalação** (padrão `C:\ProgramData\WonderAgent`; em upgrades, vem a pasta anterior).
    Só aceita pasta nova, vazia ou que já seja uma instalação do WonderAgent — a herança de ACL da pasta é
    removida (acesso só para SYSTEM, Administradores, o usuário que está instalando e o usuário do serviço),
    então a raiz da unidade ou uma pasta com outros arquivos é recusada.
-2. Coleta `clientId`, URL do servidor central, token JWT, credenciais do Reposilite e (opcionalmente) Oracle.
+2. Pergunta o **nome da instalação** no central (padrão: hostname) e a **conectividade**: modo
+   offline (atualizações por pacote, com página opcional para selecionar o pacote) e, no instalador
+   com acesso embutido, "configuração manual (avançado)" para sobrescrever central/Reposilite.
+   Sem acesso embutido (ou no avançado), coleta URL do central, credenciais do Reposilite e a
+   identificação: **Client ID vazio = cadastro automático** (no genérico, digite a chave de cadastro
+   no último campo; no embutido ela já vem no build) ou Client ID + token JWT do dashboard para
+   cadastro manual (em upgrade, token em branco mantém o do `.env`). O banco Oracle é opcional — sem ele, o deploy do WAR fica
+   **aguardando banco** (ver [offline.md](offline.md#instalação-parcial-banco-ausente-ou-inacessível)).
+   Se o cadastro não puder ser feito na hora (sem rede), o instalador avisa e o serviço tenta a cada ciclo.
 3. Pergunta a **conta do serviço**: conta padrão de serviços (`LocalSystem`) ou um **usuário específico**
    (necessário quando o certificado A3 só está acessível para o usuário do desktop). Usuário e senha são
    validados na hora (`LogonUser`); em upgrades com o mesmo usuário, deixe a senha em branco para manter a
@@ -43,10 +63,16 @@ Ver [../../packaging/windows/README.md](../../packaging/windows/README.md) para 
 
 ## Instalação manual (CLI)
 
-### 1. Obter clientId e JWT do servidor central
+### 1. Obter a chave de cadastro (ou clientId e JWT)
 
-Solicitar ao time Wonder a criação da instalação no servidor central.
-Você receberá:
+Com a **chave de cadastro** (fornecida pela Wonder), o `init` cadastra a instalação sozinho:
+
+```cmd
+> set INIT_ENROLL_KEY=<chave>
+> wonderagent.exe init --non-interactive --central-url https://central.wonder.com.br --display-name "Cliente X"
+```
+
+Alternativa (cadastro manual): solicitar ao time Wonder a criação da instalação no dashboard e usar
 - `clientId`: string imutável (ex: `cliente-abc-prod-01`)
 - `jwtToken`: token JWT de longa duração
 

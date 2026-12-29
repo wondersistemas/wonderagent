@@ -612,11 +612,16 @@ public class AgentConfigInitializer {
      * Em sistemas POSIX, grava em arquivo temporário criado já com modo 0600 e substitui atomicamente.
      */
     static void writeEnvFile(Path envFile, Map<String, String> updates) throws IOException {
+        writeEnvFile(envFile, updates, Set.of());
+    }
+
+    /** Como {@link #writeEnvFile(Path, Map)}, removendo também as chaves em {@code removals}. */
+    static void writeEnvFile(Path envFile, Map<String, String> updates, Set<String> removals) throws IOException {
         List<String> existing = Files.exists(envFile) ? Files.readAllLines(envFile, StandardCharsets.UTF_8) : List.of();
         List<String> out = new ArrayList<>();
         for (String line : existing) {
             String key = extractKey(line);
-            if (key != null && updates.containsKey(key)) {
+            if (key != null && (updates.containsKey(key) || removals.contains(key))) {
                 continue;
             }
             if (line.strip().equals("# Segredos e ambiente gerenciados pelo WonderAgent")) {
@@ -640,6 +645,33 @@ public class AgentConfigInitializer {
         });
         String content = String.join("\n", out) + "\n";
         writeRestrictedTextFile(envFile, content);
+    }
+
+    /**
+     * Atualiza chaves do {@code .env} em runtime (cadastro automático, configuração do banco pelo painel),
+     * preservando as demais linhas, e reaplica a ACL restrita ao arquivo.
+     */
+    public void updateEnvFile(Path envFile, Map<String, String> updates, Set<String> removals) throws IOException {
+        writeEnvFile(envFile, updates, removals != null ? removals : Set.of());
+        restrictSecretFilePermissions(envFile);
+    }
+
+    /**
+     * Grava um único valor escalar no {@code application.yaml} (ex: {@code agent.client-id} após o
+     * cadastro automático), preservando as demais chaves.
+     */
+    public static void setYamlString(Path yamlFile, String value, String... keys) throws IOException {
+        if (keys.length == 0) throw new IllegalArgumentException("keys vazio");
+        Map<String, Object> root = deepCopyMap(loadYamlMapIfExists(yamlFile));
+        Map<String, Object> section = root;
+        for (int i = 0; i < keys.length - 1; i++) {
+            section = ensureSection(section, keys[i]);
+        }
+        section.put(keys[keys.length - 1], sanitizeSingleLine(value));
+        StringBuilder sb = new StringBuilder();
+        sb.append("# Gerado por wonderagent init\n");
+        dumpYamlMap(sb, root, 0, true);
+        Files.writeString(yamlFile, sb.toString(), StandardCharsets.UTF_8);
     }
 
     /**

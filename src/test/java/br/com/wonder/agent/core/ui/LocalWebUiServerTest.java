@@ -33,6 +33,10 @@ import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
@@ -119,7 +123,8 @@ class LocalWebUiServerTest {
         when(driver.detectState()).thenReturn(RuntimeState.RUNNING);
         when(driver.getInstalledVersion()).thenReturn("1.42.3");
         when(driver.healthCheck()).thenReturn(HealthStatus.ok());
-        when(databaseVersionReader.readDbVersion()).thenReturn(Optional.of("42"));
+        when(databaseVersionReader.probe()).thenReturn(new br.com.wonder.agent.core.db.DbProbe(
+                br.com.wonder.agent.core.db.DbProbe.Status.OK, "42", null));
 
         HttpResponse<String> resp = http.send(
                 authenticatedGet("/api/status"),
@@ -231,6 +236,73 @@ class LocalWebUiServerTest {
                 HttpResponse.BodyHandlers.ofString());
 
         assertThat(resp.statusCode()).isEqualTo(400);
+    }
+
+    private HttpRequest authenticatedJsonPost(String path, String json) {
+        return HttpRequest.newBuilder(uri(path))
+                .header("Origin", "http://127.0.0.1:" + uiServer.getActivePort())
+                .header(LocalWebUiServer.AUTH_HEADER, uiServer.getAuthToken())
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(json))
+                .build();
+    }
+
+    @Test
+    void postDbTest_retornaResultadoDoProbeSemGravar() throws Exception {
+        var dbConfig = mock(br.com.wonder.agent.core.db.DatabaseConfigService.class);
+        setField(uiServer, "databaseConfigService", dbConfig);
+        when(dbConfig.test("jdbc:oracle:thin:@//db:1521/X", "app", "")).thenReturn(new br.com.wonder.agent.core.db.DbProbe(
+                br.com.wonder.agent.core.db.DbProbe.Status.UNREACHABLE, null, "ORA-12541"));
+
+        HttpResponse<String> resp = http.send(authenticatedJsonPost("/api/db/test",
+                "{\"url\":\"jdbc:oracle:thin:@//db:1521/X\",\"user\":\"app\",\"password\":\"\"}"),
+                HttpResponse.BodyHandlers.ofString());
+
+        assertThat(resp.statusCode()).isEqualTo(200);
+        assertThat(resp.body()).contains("\"status\":\"UNREACHABLE\"").contains("ORA-12541");
+        verify(dbConfig, never()).save(any(), any(), any(), anyBoolean(), any());
+    }
+
+    @Test
+    void postDbSave_semOriginLocal_retorna403() throws Exception {
+        var dbConfig = mock(br.com.wonder.agent.core.db.DatabaseConfigService.class);
+        setField(uiServer, "databaseConfigService", dbConfig);
+        HttpResponse<String> resp = http.send(HttpRequest.newBuilder(uri("/api/db/save"))
+                        .header(LocalWebUiServer.AUTH_HEADER, uiServer.getAuthToken())
+                        .POST(HttpRequest.BodyPublishers.ofString("{}")).build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(resp.statusCode()).isEqualTo(403);
+        verifyNoInteractions(dbConfig);
+    }
+
+    @Test
+    void postDbSave_gravaSobLockDoOrquestrador() throws Exception {
+        var dbConfig = mock(br.com.wonder.agent.core.db.DatabaseConfigService.class);
+        setField(uiServer, "databaseConfigService", dbConfig);
+        when(orchestrator.isBusy()).thenReturn(false);
+        when(orchestrator.tryRunExclusive(any())).thenAnswer(inv -> {
+            ((Runnable) inv.getArgument(0)).run();
+            return true;
+        });
+
+        HttpResponse<String> resp = http.send(authenticatedJsonPost("/api/db/save",
+                "{\"url\":\"jdbc:oracle:thin:@//db:1521/X\",\"user\":\"app\",\"password\":\"s3nha\"}"),
+                HttpResponse.BodyHandlers.ofString());
+
+        assertThat(resp.statusCode()).isEqualTo(202);
+        verify(dbConfig, timeout(2000)).save(eq("jdbc:oracle:thin:@//db:1521/X"), eq("app"), eq("s3nha"), eq(true), any());
+        Thread.sleep(150);
+        HttpResponse<String> act = http.send(authenticatedGet("/api/activity"), HttpResponse.BodyHandlers.ofString());
+        assertThat(act.body()).contains("Concluído: Configurar banco de dados").doesNotContain("s3nha");
+    }
+
+    @Test
+    void getDb_naoExpoeSenha() throws Exception {
+        when(databaseVersionReader.configuredUrl()).thenReturn(Optional.of("jdbc:oracle:thin:@//db:1521/X"));
+        when(databaseVersionReader.configuredUsername()).thenReturn(Optional.of("app"));
+        HttpResponse<String> resp = http.send(authenticatedGet("/api/db"), HttpResponse.BodyHandlers.ofString());
+        assertThat(resp.statusCode()).isEqualTo(200);
+        assertThat(resp.body()).contains("\"user\":\"app\"").doesNotContain("password");
     }
 
     @Test

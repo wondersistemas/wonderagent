@@ -105,6 +105,44 @@ public class JdkProvisioner {
         this.metadataClient = metadataClient;
     }
 
+    /** Classifier do JDK para este servidor (windows-x64 / linux-x64). */
+    public String platformClassifier() {
+        return platform().classifier();
+    }
+
+    /** Nome do pacote do JDK no cache para este servidor (ex: graalvm-community-25.0.2-windows-x64.zip). */
+    public String cacheFileName(String version) {
+        return archiveFileName(version, platform());
+    }
+
+    /** Nome do pacote do JDK para um classifier arbitrário (pacotes offline gerados para outro SO). */
+    public String cacheFileName(String version, String classifier) {
+        return archiveFileName(version, platformFor(classifier));
+    }
+
+    static Platform platformFor(String classifier) {
+        return switch (classifier) {
+            case "windows-x64" -> new Platform("windows-x64", "zip");
+            case "linux-x64" -> new Platform("linux-x64", "tar.gz");
+            default -> throw new IllegalArgumentException("Plataforma de JDK desconhecida: " + classifier
+                    + " (use windows-x64 ou linux-x64)");
+        };
+    }
+
+    /**
+     * Baixa o pacote do JDK de qualquer plataforma (validado pelo .sha1 do Reposilite) para o cache,
+     * sem instalar — usado por {@code bundle create} para montar pacotes offline para Windows a partir
+     * de uma máquina Linux.
+     */
+    public Path downloadForPlatform(String version, String classifier, Consumer<String> progress)
+            throws WildflyProvisioner.ProvisioningException {
+        Platform target = platformFor(classifier);
+        String url = buildArchiveUrl(version, target);
+        String sha1 = readRemoteSha1(url).orElseThrow(() -> new WildflyProvisioner.ProvisioningException(
+                "SHA-1 do JDK indisponível no Reposilite (" + url + ".sha1)", null));
+        return downloadArchive(version, target, sha1, progress);
+    }
+
     /** Plataforma alvo: classifier e extensão publicados no Reposilite. */
     record Platform(String classifier, String extension) {
         boolean isZip() { return "zip".equals(extension); }

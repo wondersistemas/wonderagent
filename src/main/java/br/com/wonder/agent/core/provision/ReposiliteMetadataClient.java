@@ -187,6 +187,72 @@ public class ReposiliteMetadataClient {
         }
     }
 
+    /**
+     * Última versão cujo prefixo é {@code versionPrefix} (ex: "2.45" → "2.45.7"), comparando numericamente.
+     * Usado por {@code bundle create --db-version} para resolver o último patch do WAR.
+     */
+    public String resolveLatestWithPrefix(String repositoryUrl, String repoPath,
+                                          String groupPath, String artifactId, String versionPrefix,
+                                          String username, String password)
+            throws WildflyProvisioner.ProvisioningException {
+        String url = repositoryUrl.stripTrailing() + "/" + repoPath + "/" + groupPath + "/" + artifactId
+                + "/maven-metadata.xml";
+        try {
+            HttpURLConnection conn = (HttpURLConnection) URI.create(url).toURL().openConnection();
+            conn.setConnectTimeout(10_000);
+            conn.setReadTimeout(10_000);
+            if (username != null && !username.isBlank()) {
+                String creds = Base64.getEncoder().encodeToString((username + ":" + password).getBytes());
+                conn.setRequestProperty("Authorization", "Basic " + creds);
+            }
+            int status = conn.getResponseCode();
+            if (status != 200) {
+                throw new WildflyProvisioner.ProvisioningException(
+                        "Reposilite respondeu HTTP " + status + " para " + url, null);
+            }
+            try (InputStream in = conn.getInputStream()) {
+                return latestWithPrefix(in, versionPrefix).orElseThrow(() -> new WildflyProvisioner.ProvisioningException(
+                        "Nenhuma versão " + versionPrefix + ".x de " + artifactId + " em " + url, null));
+            }
+        } catch (WildflyProvisioner.ProvisioningException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new WildflyProvisioner.ProvisioningException("Falha ao consultar versões em " + url, e);
+        }
+    }
+
+    static java.util.Optional<String> latestWithPrefix(InputStream xml, String prefix) throws Exception {
+        DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+        factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+        Document doc = factory.newDocumentBuilder().parse(xml);
+        NodeList nodes = doc.getElementsByTagName("version");
+        java.util.List<String> matching = new java.util.ArrayList<>();
+        for (int i = 0; i < nodes.getLength(); i++) {
+            String v = nodes.item(i).getTextContent().trim();
+            if (v.equals(prefix) || v.startsWith(prefix + ".")) matching.add(v);
+        }
+        return matching.stream().max(ReposiliteMetadataClient::compareNumeric);
+    }
+
+    static int compareNumeric(String a, String b) {
+        String[] pa = a.split("[.-]");
+        String[] pb = b.split("[.-]");
+        for (int i = 0; i < Math.max(pa.length, pb.length); i++) {
+            long va = i < pa.length ? parseOrZero(pa[i]) : 0;
+            long vb = i < pb.length ? parseOrZero(pb[i]) : 0;
+            if (va != vb) return Long.compare(va, vb);
+        }
+        return 0;
+    }
+
+    private static long parseOrZero(String s) {
+        try {
+            return Long.parseLong(s);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
     private static String childText(org.w3c.dom.Node parent, String tagName) {
         var children = ((org.w3c.dom.Element) parent).getElementsByTagName(tagName);
         if (children.getLength() == 0) return null;

@@ -141,6 +141,84 @@ Segredos podem ser informados via variáveis de ambiente (`INIT_JWT_TOKEN`, `INI
 SYSTEM/Administradores e grava a lista em `agent.acl.principals`. Omitido, mantém a lista atual; contas
 que saem da lista perdem as ACEs explícitas (ex: volta para LocalSystem).
 
+Cadastro automático e modo de operação:
+
+| Opção | Descrição |
+|---|---|
+| `--enroll-key <chave>` | Chave de cadastro (ou `INIT_ENROLL_KEY`). Sem `--client-id` (ou com `CONFIGURE-ME`), o `init` cadastra a instalação no central na hora (modo online). Sem rede, grava `AGENT_ENROLL_KEY` no `.env` e o serviço tenta a cada ciclo — **não** é erro (exit 0) |
+| `--display-name <nome>` | Nome exibido no central (`AGENT_DISPLAY_NAME`). Vazio = hostname |
+| `--mode online\|offline` | `AGENT_MODE`. Offline: sem cadastro, sem central/Reposilite; atualizações por pacote |
+| `--no-enroll` | Grava a chave, mas não tenta cadastrar agora |
+
+```
+> set INIT_ENROLL_KEY=<chave>
+> wonderagent.exe init --non-interactive --central-url https://central.wonder.com.br --display-name "Cliente X"
+```
+
+### `enroll`
+Cadastra a instalação no servidor central com a chave de cadastro e grava `agent.client-id`
+(`application.yaml`) e `AGENT_JWT_TOKEN` (`.env`). Reinstalação na mesma máquina e pasta
+mantém o `clientId` e rotaciona o token.
+
+| Opção | Descrição |
+|---|---|
+| `--key <chave>` | Chave de cadastro; padrão: `AGENT_ENROLL_KEY` do `.env` |
+| `--name <nome>` | Nome exibido no central |
+| `--force` | Recadastra mesmo já cadastrado (ex: token recusado com 401) |
+
+```
+> wonderagent.exe enroll
+> wonderagent.exe enroll --force --key <chave>
+```
+
+### `db-check`
+Testa a conexão com o Oracle configurado (`DB_URL`/`DB_USERNAME`/`DB_PASSWORD`, timeout 10 s) e
+mostra o status (`NOT_CONFIGURED`, `UNREACHABLE`, `NO_VERSION`, `OK`) e o `id_versaodb`.
+Exit 0 só com `OK`.
+
+### `db-config`
+Grava as credenciais do banco no `.env` do agente, propaga para o `.env` do WildFly e reinicia o
+WildFly se ele estiver rodando e algo mudou. Usado em instalações parciais (banco definitivo só no
+cliente final). O próximo ciclo faz o deploy retido (`AGUARDANDO_BANCO`).
+
+| Opção | Descrição |
+|---|---|
+| `--url` / `--user` | JDBC URL e usuário |
+| `--password` | Senha; padrão: `INIT_DB_PASSWORD` ou prompt no console (sem eco). Vazio mantém a atual |
+| `--test-only` | Só testa, não grava |
+| `--no-restart` | Não reinicia o WildFly |
+| `--clear` | Remove a configuração do banco |
+
+```
+> wonderagent.exe db-config --url jdbc:oracle:thin:@//10.0.0.20:1521/ORCL --user PROBUS
+```
+
+### `bundle import <arquivo.zip>`
+Valida (manifesto, SHA-256 de cada arquivo, plataforma do JDK) e copia o pacote offline para o
+cache (`download.temp-dir`), gravando `{agent.home}\offline\desired-state.json`. Pacote inválido
+não altera nada. Com `--apply` executa o ciclo em seguida (modo offline: provisiona JDK/WildFly
+do cache e deploya o WAR, respeitando o gate do banco). Ver [operations/offline.md](../operations/offline.md).
+
+### `bundle create`
+Gera um pacote offline numa máquina com acesso ao Reposilite (usa `download.repository.*`).
+
+| Opção | Descrição |
+|---|---|
+| `--war-version <v>` ou `--db-version <db>` | WAR explícito ou último patch `2.<db>.x` |
+| `--artifact-id` | Padrão `wnfe-war` |
+| `--wildfly-version <v>` | Inclui o ZIP do WildFly (SNAPSHOT resolvido) |
+| `--jdk-version <v>` / `--jdk-platform` | Inclui o JDK (`windows-x64` padrão, ou `linux-x64`) |
+| `--client-id` / `--name` | Instalação de destino (informativo; aviso se divergir) |
+| `-o <arquivo>` | Padrão `wonder-bundle-<nome>-<versão>-<data>.zip` |
+
+```
+> wonderagent.exe bundle create --db-version 45 --wildfly-version 1.1.0 --jdk-version 25.0.2 --name "Cliente X"
+```
+
+### `report export`
+Exporta status, inventário e histórico de deploys (offline) em JSON para importar no dashboard do
+central. `-o <arquivo>` (padrão `wonder-report-<data>.json`) ou `-o -` para stdout.
+
 ### `install`
 Registra `wonderagent.exe` (e opcionalmente o WildFly) como serviço Windows via **WinSW** (gera `WonderAgentService.xml` / `WildFlyService.xml` com rotação de logs e restart automático). Deve ser executado como Administrador.
 ```

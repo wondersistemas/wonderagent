@@ -51,6 +51,7 @@ class AgentOrchestratorTest {
         setField(orchestrator, "clientId", "cliente-abc");
         setField(orchestrator, "agentVersion", "1.0.0-SNAPSHOT");
         lenient().when(databaseVersionReader.readDbVersion()).thenReturn(java.util.Optional.empty());
+        lenient().when(databaseVersionReader.probe()).thenReturn(br.com.wonder.agent.core.db.DbProbe.notConfigured());
         orchestrator.startServiceMode();
 
         desiredState = new DesiredState(
@@ -66,7 +67,7 @@ class AgentOrchestratorTest {
 
     @Test
     void poll_quandoVersaoJaInstalada_naoDeployaEReportaStatus() {
-        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(desiredState);
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(java.util.Optional.of(desiredState));
         when(driver.getInstalledVersion()).thenReturn("2.5.0");
         when(driver.detectState()).thenReturn(RuntimeState.RUNNING);
         when(driver.healthCheck()).thenReturn(HealthStatus.ok());
@@ -82,7 +83,7 @@ class AgentOrchestratorTest {
     @Test
     void poll_quandoVersaoIgualEChecksumConfere_naoFazDeploy() throws Exception {
         String sha1 = "4e1243bd22c66e76c2ba9eddc1f91394e57f9f83";
-        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(desiredState);
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(java.util.Optional.of(desiredState));
         when(driver.getInstalledVersion()).thenReturn("2.5.0");
         when(driver.getInstalledChecksum()).thenReturn(java.util.Optional.of(sha1));
         when(zsyncChecksumReader.readSha1(any())).thenReturn(java.util.Optional.of(sha1));
@@ -96,7 +97,7 @@ class AgentOrchestratorTest {
 
     @Test
     void poll_quandoVersaoIgualMasChecksumDiverge_forcaDownloadEDeploy() throws Exception {
-        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(desiredState);
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(java.util.Optional.of(desiredState));
         when(driver.getInstalledVersion()).thenReturn("2.5.0").thenReturn("2.5.0");
         when(driver.getInstalledChecksum()).thenReturn(java.util.Optional.of("checksum-corrompido"));
         when(zsyncChecksumReader.readSha1(any())).thenReturn(java.util.Optional.of("checksum-remoto-correto"));
@@ -116,7 +117,7 @@ class AgentOrchestratorTest {
 
     @Test
     void poll_quandoVersaoIgualEChecksumRemotoIndisponivel_naoFazDeploy() throws Exception {
-        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(desiredState);
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(java.util.Optional.of(desiredState));
         when(driver.getInstalledVersion()).thenReturn("2.5.0");
         when(driver.getInstalledChecksum()).thenReturn(java.util.Optional.of("sha1-local"));
         when(zsyncChecksumReader.readSha1(any())).thenReturn(java.util.Optional.empty());
@@ -130,7 +131,7 @@ class AgentOrchestratorTest {
 
     @Test
     void poll_quandoVersaoIgualEChecksumLocalAusenteECacheAusente_forcaDownloadEDeploy() throws Exception {
-        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(desiredState);
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(java.util.Optional.of(desiredState));
         when(driver.getInstalledVersion()).thenReturn("2.5.0").thenReturn("2.5.0");
         when(driver.getInstalledChecksum()).thenReturn(java.util.Optional.empty());
         when(artifactDownloader.readCachedSha1(any())).thenReturn(java.util.Optional.empty());
@@ -152,7 +153,7 @@ class AgentOrchestratorTest {
     @Test
     void poll_quandoVersaoIgualEChecksumLocalAusenteMasCacheConfere_naoFazDownload() throws Exception {
         String sha1 = "abc123";
-        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(desiredState);
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(java.util.Optional.of(desiredState));
         when(driver.getInstalledVersion()).thenReturn("2.5.0");
         when(driver.getInstalledChecksum()).thenReturn(java.util.Optional.empty());
         when(artifactDownloader.readCachedSha1(any())).thenReturn(java.util.Optional.of(sha1));
@@ -168,7 +169,7 @@ class AgentOrchestratorTest {
 
     @Test
     void poll_quandoVersaoDesatualizada_baixaEFazDeploy() throws Exception {
-        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(desiredState);
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(java.util.Optional.of(desiredState));
         when(driver.getInstalledVersion()).thenReturn("2.4.0").thenReturn("2.5.0");
         when(artifactDownloader.download(any(), any(), any())).thenAnswer(inv ->
                 ((Artifact) inv.getArgument(0)).withLocalFile(Path.of("/tmp/wnfe-war-2.5.0.war")));
@@ -187,7 +188,7 @@ class AgentOrchestratorTest {
 
     @Test
     void poll_quandoDownloadFalha_reportaStatusSemDeploy() throws Exception {
-        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(desiredState);
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(java.util.Optional.of(desiredState));
         when(driver.getInstalledVersion()).thenReturn("2.4.0");
         when(artifactDownloader.download(any(), any(), any()))
                 .thenThrow(new ArtifactDownloader.DownloadException("S3 indisponível", new Exception()));
@@ -205,7 +206,7 @@ class AgentOrchestratorTest {
         DeployResult falha = DeployResult.failure("2.5.0", Duration.ofSeconds(10),
                 RuntimeState.STOPPED, RuntimeState.STOPPED, "Falha ao copiar artefato");
 
-        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(desiredState);
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(java.util.Optional.of(desiredState));
         when(driver.getInstalledVersion()).thenReturn("2.4.0").thenReturn("2.4.0");
         when(artifactDownloader.download(any(), any(), any())).thenAnswer(inv ->
                 ((Artifact) inv.getArgument(0)).withLocalFile(Path.of("/tmp/wnfe-war-2.5.0.war")));
@@ -220,7 +221,7 @@ class AgentOrchestratorTest {
 
     @Test
     void poll_quandoStatusReport_inclueVersaoDoAgente() throws Exception {
-        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(desiredState);
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(java.util.Optional.of(desiredState));
         when(driver.getInstalledVersion()).thenReturn("2.5.0");
         when(driver.detectState()).thenReturn(RuntimeState.RUNNING);
         when(driver.healthCheck()).thenReturn(HealthStatus.ok());
@@ -235,6 +236,140 @@ class AgentOrchestratorTest {
         assertThat(report.installedVersion()).isEqualTo("2.5.0");
         assertThat(report.runtimeState()).isEqualTo(RuntimeState.RUNNING);
         assertThat(report.healthy()).isTrue();
+    }
+
+    @Test
+    void poll_quandoCentralSemVersaoDefinida_naoDeployaEReportaStatus() {
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(java.util.Optional.empty());
+        when(driver.getInstalledVersion()).thenReturn(null);
+        when(driver.healthCheck()).thenReturn(HealthStatus.unhealthy("parado"));
+
+        var mensagens = new java.util.ArrayList<String>();
+        AgentOrchestrator.PollOutcome outcome = orchestrator.pollNowWithOutcome(mensagens::add);
+
+        assertThat(outcome).isEqualTo(AgentOrchestrator.PollOutcome.SUCCESS);
+        assertThat(mensagens).contains(AgentOrchestrator.NO_DESIRED_STATE_MESSAGE);
+        verify(centralClient).reportStatus(eq("cliente-abc"), any(AgentStatusReport.class));
+        verifyNoInteractions(deployPipeline, artifactDownloader, wildflyProvisioner, selfUpdater);
+    }
+
+    @Test
+    void poll_comBancoInacessivelERequireDb_retemDeploySemFalha() throws Exception {
+        setField(orchestrator, "requireDb", true);
+        when(databaseVersionReader.probe()).thenReturn(new br.com.wonder.agent.core.db.DbProbe(
+                br.com.wonder.agent.core.db.DbProbe.Status.UNREACHABLE, null, "ORA-12541"));
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(java.util.Optional.of(desiredState));
+        when(driver.getInstalledVersion()).thenReturn(null);
+        when(artifactDownloader.download(any(), any(), any())).thenAnswer(inv ->
+                ((Artifact) inv.getArgument(0)).withLocalFile(java.nio.file.Path.of("/tmp/wnfe-war-2.5.0.war")));
+        when(driver.detectState()).thenReturn(RuntimeState.STOPPED);
+        when(driver.healthCheck()).thenReturn(HealthStatus.unhealthy("parado"));
+
+        AgentOrchestrator.PollOutcome outcome = orchestrator.pollNowWithOutcome(m -> {});
+
+        assertThat(outcome).isEqualTo(AgentOrchestrator.PollOutcome.SUCCESS);
+        verify(deployPipeline, never()).execute(any());
+        verify(centralClient, never()).reportDeployResult(any(), any());
+        ArgumentCaptor<AgentStatusReport> captor = ArgumentCaptor.forClass(AgentStatusReport.class);
+        verify(centralClient).reportStatus(eq("cliente-abc"), captor.capture());
+        assertThat(captor.getValue().pendingReason()).isEqualTo(AgentOrchestrator.PENDING_DB);
+        assertThat(captor.getValue().dbStatus()).isEqualTo("UNREACHABLE");
+    }
+
+    @Test
+    void poll_comBancoOkERequireDb_deploya() throws Exception {
+        setField(orchestrator, "requireDb", true);
+        when(databaseVersionReader.probe()).thenReturn(new br.com.wonder.agent.core.db.DbProbe(
+                br.com.wonder.agent.core.db.DbProbe.Status.OK, "42", null));
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(java.util.Optional.of(desiredState));
+        when(driver.getInstalledVersion()).thenReturn(null);
+        when(artifactDownloader.download(any(), any(), any())).thenAnswer(inv ->
+                ((Artifact) inv.getArgument(0)).withLocalFile(java.nio.file.Path.of("/tmp/wnfe-war-2.5.0.war")));
+        when(deployPipeline.execute(any())).thenReturn(
+                DeployResult.success("2.5.0", Duration.ofSeconds(10), RuntimeState.STOPPED, RuntimeState.RUNNING));
+        when(driver.detectState()).thenReturn(RuntimeState.RUNNING);
+        when(driver.healthCheck()).thenReturn(HealthStatus.ok());
+
+        assertThat(orchestrator.pollNowWithOutcome(m -> {})).isEqualTo(AgentOrchestrator.PollOutcome.SUCCESS);
+        verify(deployPipeline).execute(any());
+    }
+
+    @Test
+    void poll_comCadastroPendenteQueFalha_naoConsultaCentral() throws Exception {
+        var enrollment = mock(br.com.wonder.agent.core.identity.EnrollmentService.class);
+        when(enrollment.ensureEnrolled(any())).thenReturn(br.com.wonder.agent.core.identity.EnrollmentService.Outcome.FAILED);
+        setField(orchestrator, "enrollmentService", enrollment);
+
+        assertThat(orchestrator.pollNowWithOutcome(m -> {})).isEqualTo(AgentOrchestrator.PollOutcome.FAILURE);
+        verify(centralClient, never()).fetchDesiredState(any());
+    }
+
+    private br.com.wonder.agent.core.offline.OfflineStore offlineStoreWith(Path home, Path war, String warVersion,
+                                                                           String wildflyVersion) throws Exception {
+        var store = br.com.wonder.agent.core.offline.OfflineStore.at(home);
+        var manifest = new br.com.wonder.agent.model.bundle.BundleManifest(1, java.time.Instant.now(), "teste", null, null,
+                "wnfe-war", warVersion, wildflyVersion, null, null, null, java.util.List.of());
+        store.saveDesiredState(new br.com.wonder.agent.core.offline.OfflineDesiredState(manifest, java.time.Instant.now(),
+                "b.zip", war != null ? war.toString() : null));
+        return store;
+    }
+
+    @Test
+    void offline_semPacote_naoFalaComCentral() throws Exception {
+        Path home = Files.createTempDirectory("offline-home");
+        setField(orchestrator, "agentMode", "offline");
+        setField(orchestrator, "offlineStore", br.com.wonder.agent.core.offline.OfflineStore.at(home));
+        when(driver.detectState()).thenReturn(RuntimeState.STOPPED);
+        when(driver.healthCheck()).thenReturn(HealthStatus.unhealthy("parado"));
+
+        var msgs = new java.util.ArrayList<String>();
+        assertThat(orchestrator.pollNowWithOutcome(msgs::add)).isEqualTo(AgentOrchestrator.PollOutcome.SUCCESS);
+        assertThat(msgs).contains(AgentOrchestrator.NO_BUNDLE_MESSAGE);
+        verifyNoInteractions(centralClient, selfUpdater, artifactDownloader);
+        assertThat(br.com.wonder.agent.core.offline.OfflineStore.at(home).lastStatus()).isPresent();
+    }
+
+    @Test
+    void offline_comPacote_provisionaDoCacheEDeployaWarLocal() throws Exception {
+        Path home = Files.createTempDirectory("offline-home");
+        Path war = Files.createTempFile("wnfe-war-2.6.0", ".war");
+        setField(orchestrator, "agentMode", "offline");
+        setField(orchestrator, "offlineStore", offlineStoreWith(home, war, "2.6.0", "1.1.0"));
+        when(driver.detectState()).thenReturn(RuntimeState.RUNNING);
+        when(driver.healthCheck()).thenReturn(HealthStatus.ok());
+        when(driver.getInstalledVersion()).thenReturn("2.5.0");
+        when(wildflyProvisioner.applyFromCache(eq("1.1.0"), any())).thenReturn(false);
+        when(deployPipeline.execute(any())).thenReturn(
+                DeployResult.success("2.6.0", Duration.ofSeconds(10), RuntimeState.RUNNING, RuntimeState.RUNNING));
+
+        assertThat(orchestrator.pollNowWithOutcome(m -> {})).isEqualTo(AgentOrchestrator.PollOutcome.SUCCESS);
+
+        ArgumentCaptor<Artifact> art = ArgumentCaptor.forClass(Artifact.class);
+        verify(deployPipeline).execute(art.capture());
+        assertThat(art.getValue().localFile()).isEqualTo(war);
+        assertThat(art.getValue().version()).isEqualTo("2.6.0");
+        verify(wildflyProvisioner).applyFromCache(eq("1.1.0"), any());
+        verify(wildflyProvisioner, never()).ensureVersion(any(), any());
+        verifyNoInteractions(centralClient, artifactDownloader);
+        var store = br.com.wonder.agent.core.offline.OfflineStore.at(home);
+        assertThat(store.deployResults()).hasSize(1);
+    }
+
+    @Test
+    void offline_warJaInstaladoComMesmoChecksum_naoDeploya() throws Exception {
+        Path home = Files.createTempDirectory("offline-home");
+        Path war = Files.createTempFile("wnfe-war-2.6.0", ".war");
+        Files.writeString(war, "conteudo");
+        setField(orchestrator, "agentMode", "offline");
+        setField(orchestrator, "offlineStore", offlineStoreWith(home, war, "2.6.0", null));
+        when(driver.detectState()).thenReturn(RuntimeState.RUNNING);
+        when(driver.healthCheck()).thenReturn(HealthStatus.ok());
+        when(driver.getInstalledVersion()).thenReturn("2.6.0");
+        when(driver.getInstalledChecksum()).thenReturn(java.util.Optional.of(
+                br.com.wonder.agent.model.util.FileChecksum.sha1(war)));
+
+        assertThat(orchestrator.pollNowWithOutcome(m -> {})).isEqualTo(AgentOrchestrator.PollOutcome.SUCCESS);
+        verify(deployPipeline, never()).execute(any());
     }
 
     @Test
@@ -275,7 +410,7 @@ class AgentOrchestratorTest {
             insideFirstPoll.countDown();
             allowFirstPollFinish.await(5, java.util.concurrent.TimeUnit.SECONDS);
             concurrentCalls.decrementAndGet();
-            return desiredState;
+            return java.util.Optional.of(desiredState);
         });
         when(driver.getInstalledVersion()).thenReturn("2.5.0");
         when(driver.detectState()).thenReturn(RuntimeState.RUNNING);
@@ -387,7 +522,7 @@ class AgentOrchestratorTest {
                 "https://deploy.wonder.com.br/wonderagent-9.9.9.exe",
                 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
-        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(desiredWithAgentAndWf);
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(java.util.Optional.of(desiredWithAgentAndWf));
         when(driver.getInstalledVersion()).thenReturn("2.5.0");
         when(artifactDownloader.download(any(), any(), any())).thenAnswer(inv ->
                 ((Artifact) inv.getArgument(0)).withLocalFile(Path.of("/tmp/wnfe-war-2.6.0.war")));
@@ -401,7 +536,7 @@ class AgentOrchestratorTest {
 
     @Test
     void downloadArtifactOnly_quandoDownloadFalha_retornaFalse() throws Exception {
-        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(desiredState);
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(java.util.Optional.of(desiredState));
         when(driver.getInstalledVersion()).thenReturn("2.4.0");
         when(artifactDownloader.download(any(), any(), any()))
                 .thenThrow(new ArtifactDownloader.DownloadException("rede indisponível", new Exception()));
@@ -419,7 +554,7 @@ class AgentOrchestratorTest {
 
     @Test
     void pollNow_falhaNoJdk_naoProvisionaWildflyNemDeploya() throws Exception {
-        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(desiredWithJdk("1.2.0"));
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(java.util.Optional.of(desiredWithJdk("1.2.0")));
         when(jdkProvisioner.isManaged("25.0.2")).thenReturn(true);
         when(jdkProvisioner.ensureVersion(eq("25.0.2"), any()))
                 .thenThrow(new WildflyProvisioner.ProvisioningException("404 no Reposilite", null));
@@ -437,7 +572,7 @@ class AgentOrchestratorTest {
 
     @Test
     void pollNow_jdkProvisionadoAntesDoWildfly() throws Exception {
-        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(desiredWithJdk("1.2.0"));
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(java.util.Optional.of(desiredWithJdk("1.2.0")));
         when(jdkProvisioner.isManaged("25.0.2")).thenReturn(true);
         when(driver.detectState()).thenReturn(RuntimeState.STOPPED);
         when(driver.getInstalledVersion()).thenReturn("2.5.0");
@@ -453,7 +588,7 @@ class AgentOrchestratorTest {
 
     @Test
     void pollNow_jdkMudouComWildflyRodandoESemDeploy_reiniciaWildfly() throws Exception {
-        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(desiredWithJdk(null));
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(java.util.Optional.of(desiredWithJdk(null)));
         when(jdkProvisioner.isManaged("25.0.2")).thenReturn(true);
         when(jdkProvisioner.ensureVersion(eq("25.0.2"), any())).thenReturn(true);
         var state = new java.util.concurrent.atomic.AtomicReference<>(RuntimeState.RUNNING);
@@ -476,7 +611,7 @@ class AgentOrchestratorTest {
 
     @Test
     void pollNow_jdkInalterado_naoReiniciaWildfly() throws Exception {
-        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(desiredWithJdk(null));
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(java.util.Optional.of(desiredWithJdk(null)));
         when(jdkProvisioner.isManaged("25.0.2")).thenReturn(true);
         when(jdkProvisioner.ensureVersion(eq("25.0.2"), any())).thenReturn(false);
         when(driver.detectState()).thenReturn(RuntimeState.RUNNING);

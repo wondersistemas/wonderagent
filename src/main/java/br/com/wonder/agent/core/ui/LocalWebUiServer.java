@@ -1,7 +1,12 @@
 package br.com.wonder.agent.core.ui;
 
 import br.com.wonder.agent.core.config.AgentConfigInitializer;
+import br.com.wonder.agent.core.db.DatabaseConfigService;
 import br.com.wonder.agent.core.db.DatabaseVersionReader;
+import br.com.wonder.agent.core.db.DbProbe;
+import br.com.wonder.agent.core.identity.EnrollmentService;
+import br.com.wonder.agent.core.offline.BundleImporter;
+import br.com.wonder.agent.core.offline.OfflineStore;
 import br.com.wonder.agent.core.poll.AgentOrchestrator;
 import br.com.wonder.agent.core.provision.JdkProvisioner;
 import br.com.wonder.agent.core.provision.WildflyProvisioner;
@@ -16,11 +21,13 @@ import io.quarkus.runtime.ShutdownEvent;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
+import br.com.wonder.agent.core.identity.AgentIdentity;
 import lombok.extern.slf4j.Slf4j;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.net.InetAddress;
@@ -87,9 +94,22 @@ public class LocalWebUiServer {
     @Inject JdkProvisioner jdkProvisioner;
     @Inject DatabaseVersionReader databaseVersionReader;
     @Inject AgentConfigInitializer configInitializer;
+    @Inject DatabaseConfigService databaseConfigService;
+    @Inject EnrollmentService enrollmentService;
+    @Inject BundleImporter bundleImporter;
+    @Inject OfflineStore offlineStore;
+
+    @ConfigProperty(name = "download.temp-dir", defaultValue = "wonderagent-data/downloads")
+    String downloadTempDir;
+
+    @ConfigProperty(name = "agent.mode", defaultValue = "online")
+    String agentMode;
 
     @ConfigProperty(name = "agent.client-id", defaultValue = "CONFIGURE-ME")
     String clientId;
+
+    /** clientId atualizado após cadastro automático; {@link #clientId} é o fallback (testes). */
+    @Inject br.com.wonder.agent.core.identity.AgentIdentity identity;
 
     @ConfigProperty(name = "agent.version", defaultValue = "1.0.0-SNAPSHOT")
     String agentVersion;
@@ -215,6 +235,12 @@ public class LocalWebUiServer {
                         appendActivity(killed ? "WildFly encerrado forçadamente." : "AVISO: WildFly pode ainda estar rodando.");
                         return killed;
                     })));
+
+            http.createContext("/api/bundle/import", this::handleBundleImport);
+            http.createContext("/api/offline/report", this::handleOfflineReport);
+            http.createContext("/api/db", this::handleDbInfo);
+            http.createContext("/api/db/test", this::handleDbTest);
+            http.createContext("/api/db/save", this::handleDbSave);
 
             http.start();
             this.server = http;
@@ -375,12 +401,11 @@ public class LocalWebUiServer {
         RuntimeState state = driver.detectState();
         String installedVersion = driver.getInstalledVersion();
         HealthStatus health = driver.healthCheck();
-        Optional<String> dbVersion = databaseVersionReader != null
-                ? databaseVersionReader.readDbVersion()
-                : Optional.empty();
+        DbProbe db = databaseVersionReader != null ? databaseVersionReader.probe() : null;
+        if (db == null) db = DbProbe.notConfigured();
 
         Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("clientId", clientId);
+        payload.put("clientId", currentClientId());
         payload.put("agentVersion", agentVersion);
         payload.put("centralUrl", centralUrl);
         payload.put("pollInterval", pollInterval);
@@ -391,15 +416,29 @@ public class LocalWebUiServer {
         payload.put("installedVersion", installedVersion);
         payload.put("healthy", health != null && health.healthy());
         payload.put("healthDetails", health != null ? health.details() : "Indisponível");
-        payload.put("dbVersion", dbVersion.orElse(null));
+        payload.put("dbVersion", db.isOk() ? db.dbVersion() : null);
+        payload.put("dbStatus", db.status().name());
+        payload.put("dbDescription", db.describe());
+        payload.put("agentMode", agentMode);
+        payload.put("offlineBundle", offlineStore == null ? null : offlineStore.loadDesiredState()
+                .map(d -> BundleImporter.describe(d.manifest()) + " — importado em " + d.importedAt())
+                .orElse(null));
+        payload.put("enrolled", identity == null || identity.isEnrolled());
+        payload.put("enrollmentPending", enrollmentService != null && enrollmentService.hasPendingEnrollment());
         payload.put("jdkVersion", jdkProvisioner != null ? jdkProvisioner.installedVersion().orElse(null) : null);
         payload.put("timestamp", Instant.now().toString());
         return new StatusSnapshot(Collections.unmodifiableMap(payload), System.currentTimeMillis());
     }
 
+    private String currentClientId() {
+        if (identity == null) return clientId;
+        String id = identity.clientId();
+        return id.isBlank() ? AgentIdentity.UNCONFIGURED_CLIENT_ID : id;
+    }
+
     private Map<String, Object> buildPendingStatusPayload() {
         Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("clientId", clientId);
+        payload.put("clientId", currentClientId());
         payload.put("agentVersion", agentVersion);
         payload.put("centralUrl", centralUrl);
         payload.put("pollInterval", pollInterval);
@@ -505,17 +544,25 @@ public class LocalWebUiServer {
 
     private void handleAction(HttpExchange ex, String label, Supplier<ActionOutcome> task)
             throws IOException {
-        if (!requireValidHost(ex, true)) return;
+        if (!validateAuthenticatedPost(ex)) return;
+        startAction(ex, label, task);
+    }
+
+    /** Host, método POST, Origin local e token — exigidos por toda ação que altera estado. */
+    private boolean validateAuthenticatedPost(HttpExchange ex) throws IOException {
+        if (!requireValidHost(ex, true)) return false;
         if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
             sendJson(ex, 405, Map.of("error", "Method Not Allowed"));
-            return;
+            return false;
         }
         if (!isLocalOrigin(ex)) {
             sendJson(ex, 403, Map.of("error", "Forbidden origin"));
-            return;
+            return false;
         }
-        if (!requireAuthenticated(ex)) return;
+        return requireAuthenticated(ex);
+    }
 
+    private void startAction(HttpExchange ex, String label, Supplier<ActionOutcome> task) throws IOException {
         if (orchestrator != null && orchestrator.isBusy()) {
             sendJson(ex, 409, Map.of("error", "Já existe um ciclo de poll/deploy em execução no orquestrador."));
             return;
@@ -543,6 +590,171 @@ public class LocalWebUiServer {
             }
         });
         sendJson(ex, 202, Map.of("status", "accepted", "action", label));
+    }
+
+    /** Credenciais de banco enviadas pelo painel (senha nunca é devolvida). */
+    record DbForm(String url, String user, String password) {}
+
+    private static final int MAX_FORM_BYTES = 16 * 1024;
+
+    private DbForm readDbForm(HttpExchange ex) throws IOException {
+        byte[] body = ex.getRequestBody().readNBytes(MAX_FORM_BYTES + 1);
+        if (body.length > MAX_FORM_BYTES) throw new IOException("Corpo da requisição muito grande");
+        Map<?, ?> m = body.length == 0 ? Map.of() : MAPPER.readValue(body, Map.class);
+        return new DbForm(str(m.get("url")), str(m.get("user")), str(m.get("password")));
+    }
+
+    private static String str(Object o) {
+        return o == null ? null : o.toString();
+    }
+
+    private void handleDbInfo(HttpExchange ex) throws IOException {
+        if (!"/api/db".equals(ex.getRequestURI().getPath())) {
+            sendJson(ex, 404, Map.of("error", "Not Found"));
+            return;
+        }
+        if (!requireValidHost(ex, true)) return;
+        if (!"GET".equalsIgnoreCase(ex.getRequestMethod())) {
+            sendJson(ex, 405, Map.of("error", "Method Not Allowed"));
+            return;
+        }
+        if (!requireAuthenticated(ex)) return;
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("url", databaseVersionReader != null ? databaseVersionReader.configuredUrl().orElse("") : "");
+        payload.put("user", databaseVersionReader != null ? databaseVersionReader.configuredUsername().orElse("") : "");
+        sendJson(ex, 200, payload);
+    }
+
+    private void handleDbTest(HttpExchange ex) throws IOException {
+        if (!validateAuthenticatedPost(ex)) return;
+        if (databaseConfigService == null) {
+            sendJson(ex, 503, Map.of("error", "Configuração de banco indisponível"));
+            return;
+        }
+        DbForm form;
+        try {
+            form = readDbForm(ex);
+        } catch (IOException e) {
+            sendJson(ex, 400, Map.of("error", "Requisição inválida: " + e.getMessage()));
+            return;
+        }
+        DbProbe probe = databaseConfigService.test(form.url(), form.user(), form.password());
+        sendJson(ex, 200, Map.of("status", probe.status().name(), "ok", probe.isOk(), "description", probe.describe()));
+    }
+
+    private void handleDbSave(HttpExchange ex) throws IOException {
+        if (!validateAuthenticatedPost(ex)) return;
+        if (databaseConfigService == null) {
+            sendJson(ex, 503, Map.of("error", "Configuração de banco indisponível"));
+            return;
+        }
+        DbForm form;
+        try {
+            form = readDbForm(ex);
+        } catch (IOException e) {
+            sendJson(ex, 400, Map.of("error", "Requisição inválida: " + e.getMessage()));
+            return;
+        }
+        startAction(ex, "Configurar banco de dados", () -> runUnderOrchestratorLock(() -> {
+            try {
+                databaseConfigService.save(form.url(), form.user(), form.password(), true, this::appendActivity);
+                appendActivity("Use \"Verificar Atualização Agora\" para aplicar um deploy retido aguardando o banco.");
+                return true;
+            } catch (IOException e) {
+                appendActivity("ERRO ao gravar configuração do banco: " + e.getMessage());
+                return false;
+            }
+        }));
+    }
+
+    /** Pacotes offline trazem WAR + WildFly + JDK: algumas centenas de MB. */
+    static final long MAX_BUNDLE_BYTES = 4L * 1024 * 1024 * 1024;
+
+    private void handleBundleImport(HttpExchange ex) throws IOException {
+        if (!validateAuthenticatedPost(ex)) return;
+        if (bundleImporter == null) {
+            sendJson(ex, 503, Map.of("error", "Importação de pacotes indisponível"));
+            return;
+        }
+        if (orchestrator != null && orchestrator.isBusy() || actionBusy.get()) {
+            sendJson(ex, 409, Map.of("error", "Já existe uma ação ou ciclo em andamento — tente de novo em instantes."));
+            return;
+        }
+        Path dir = Path.of(downloadTempDir);
+        Files.createDirectories(dir);
+        Path upload = dir.resolve("upload-" + System.currentTimeMillis() + ".zip.part");
+        long total = 0;
+        try (InputStream in = ex.getRequestBody(); OutputStream out = Files.newOutputStream(upload)) {
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+                if (total > MAX_BUNDLE_BYTES) throw new IOException("pacote maior que o limite de 4 GB");
+                out.write(buf, 0, n);
+            }
+        } catch (IOException e) {
+            Files.deleteIfExists(upload);
+            sendJson(ex, 400, Map.of("error", "Falha no envio do pacote: " + e.getMessage()));
+            return;
+        }
+        if (total == 0) {
+            Files.deleteIfExists(upload);
+            sendJson(ex, 400, Map.of("error", "Pacote vazio"));
+            return;
+        }
+        startAction(ex, "Importar pacote offline", () -> {
+            try {
+                ActionOutcome imported = runUnderOrchestratorLock(() -> {
+                    try {
+                        bundleImporter.importBundle(upload, this::appendActivity);
+                        return true;
+                    } catch (BundleImporter.BundleException e) {
+                        appendActivity("ERRO: " + e.getMessage());
+                        return false;
+                    }
+                });
+                if (imported != ActionOutcome.OK || orchestrator == null) return imported;
+                if (!orchestrator.isOffline()) {
+                    appendActivity("Agente em modo online: o pacote só pré-carregou o cache (o servidor central define a versão).");
+                    return ActionOutcome.OK;
+                }
+                appendActivity("Aplicando pacote...");
+                return switch (orchestrator.pollNowWithOutcome(this::appendActivity)) {
+                    case SUCCESS -> ActionOutcome.OK;
+                    case FAILURE -> ActionOutcome.FAILED;
+                    case BUSY -> ActionOutcome.BUSY;
+                };
+            } finally {
+                try { Files.deleteIfExists(upload); } catch (IOException ignored) {}
+            }
+        });
+    }
+
+    private void handleOfflineReport(HttpExchange ex) throws IOException {
+        if (!requireValidHost(ex, true)) return;
+        if (!"GET".equalsIgnoreCase(ex.getRequestMethod())) {
+            sendJson(ex, 405, Map.of("error", "Method Not Allowed"));
+            return;
+        }
+        if (!requireAuthenticated(ex)) return;
+        if (offlineStore == null) {
+            sendJson(ex, 503, Map.of("error", "Relatório offline indisponível"));
+            return;
+        }
+        String id = currentClientId();
+        if (AgentIdentity.UNCONFIGURED_CLIENT_ID.equals(id)) {
+            id = offlineStore.loadDesiredState().map(d -> d.manifest().clientId()).orElse(id);
+        }
+        byte[] bytes = OfflineStore.MAPPER.writerWithDefaultPrettyPrinter()
+                .writeValueAsBytes(offlineStore.buildReport(id, agentVersion));
+        ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+        ex.getResponseHeaders().set("Content-Disposition",
+                "attachment; filename=\"wonder-report-" + java.time.LocalDate.now() + ".json\"");
+        ex.getResponseHeaders().set("Cache-Control", "no-store");
+        ex.sendResponseHeaders(200, bytes.length);
+        try (OutputStream os = ex.getResponseBody()) {
+            os.write(bytes);
+        }
     }
 
     private boolean requireValidHost(HttpExchange ex, boolean jsonResponse) throws IOException {
@@ -828,6 +1040,7 @@ public class LocalWebUiServer {
                 button.sec { background:#334155; }
                 button.danger { background:#dc2626; }
                 button:disabled { opacity:.5; cursor:not-allowed; }
+                input[type="text"].field { background:#020617; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:10px 12px; font-size:13px; min-width:300px; flex:1; }
                 input[type="password"] { background:#020617; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:10px 12px; font-size:13px; min-width:300px; flex:1; }
                 pre { background:#020617; border:1px solid var(--border); border-radius:8px; padding:12px; max-height:340px; overflow:auto; font-size:12px; line-height:1.45; margin:8px 0 0; white-space:pre-wrap; word-break:break-word; }
                 .row { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
@@ -889,6 +1102,40 @@ public class LocalWebUiServer {
                     <pre id="activityBox">Nenhuma ação executada nesta sessão.</pre>
                   </div>
 
+                  <div class="card" id="offlineCard">
+                    <div class="row">
+                      <div class="label">Pacote Offline</div>
+                      <div class="sub" id="offlineInfo">-</div>
+                    </div>
+                    <div class="sub" style="margin-top:6px;">Para servidores sem acesso à rede da Wonder: importe o pacote (WAR + WildFly + JDK) gerado no servidor central ou por <code>wonderagent bundle create</code>. No modo offline o pacote é aplicado em seguida.</div>
+                    <div class="actions" style="margin-top:12px;">
+                      <input type="file" id="bundleFile" accept=".zip" />
+                      <button onclick="uploadBundle()" id="btnBundle">Importar Pacote</button>
+                      <button class="sec" onclick="exportReport()">Exportar Relatório</button>
+                      <span class="sub" id="bundleResult"></span>
+                    </div>
+                  </div>
+
+                  <div class="card" id="dbCard">
+                    <div class="row">
+                      <div class="label">Banco de Dados (Oracle)</div>
+                      <div class="sub" id="dbStatusLabel">-</div>
+                    </div>
+                    <div class="sub" id="dbPending" style="color:#fcd34d;margin-top:6px;"></div>
+                    <div class="actions" style="margin-top:12px;">
+                      <input type="text" class="field" id="dbUrl" placeholder="jdbc:oracle:thin:@//servidor:1521/SERVICO" autocomplete="off" />
+                    </div>
+                    <div class="actions" style="margin-top:8px;">
+                      <input type="text" class="field" id="dbUser" placeholder="Usuário Oracle" autocomplete="off" />
+                      <input type="password" id="dbPass" placeholder="Senha (vazio mantém a atual)" autocomplete="new-password" />
+                    </div>
+                    <div class="actions" style="margin-top:8px;">
+                      <button class="sec" onclick="testDb()" id="btnDbTest">Testar Conexão</button>
+                      <button onclick="saveDb()" id="btnDbSave">Salvar e Aplicar</button>
+                      <span class="sub" id="dbResult"></span>
+                    </div>
+                  </div>
+
                   <div class="card">
                     <div class="row">
                       <div class="label">Logs (<span id="logPath">-</span>)</div>
@@ -916,6 +1163,8 @@ public class LocalWebUiServer {
                     <div class="label">Configuração Ativa (somente leitura)</div>
                     <dl class="kv">
                       <dt>Client ID</dt><dd id="cfgClient">-</dd>
+                      <dt>Cadastro no Central</dt><dd id="cfgEnroll">-</dd>
+                      <dt>Modo</dt><dd id="cfgMode">-</dd>
                       <dt>Servidor Central</dt><dd id="cfgCentral">-</dd>
                       <dt>Diretório do Agente</dt><dd id="cfgHome">-</dd>
                       <dt>WildFly Home</dt><dd id="cfgWf">-</dd>
@@ -986,6 +1235,14 @@ public class LocalWebUiServer {
                   document.getElementById('agentVersion').textContent = d.agentVersion;
                   document.getElementById('pollInterval').textContent = 'Poll: ' + d.pollInterval;
                   document.getElementById('cfgClient').textContent = d.clientId;
+                  document.getElementById('cfgEnroll').textContent = d.enrolled ? 'Cadastrado'
+                      : (d.enrollmentPending ? 'Pendente — será feito no próximo ciclo com acesso ao servidor central' : 'Não cadastrado (configure client-id/token)');
+                  document.getElementById('cfgMode').textContent = d.agentMode === 'offline' ? 'Offline (pacotes importados manualmente)' : 'Online';
+                  document.getElementById('dbStatusLabel').textContent = d.dbDescription || '-';
+                  document.getElementById('offlineInfo').textContent = d.offlineBundle
+                      ? ('Último pacote: ' + d.offlineBundle) : (d.agentMode === 'offline' ? 'Nenhum pacote importado' : 'Modo online');
+                  document.getElementById('dbPending').textContent = (d.dbStatus && d.dbStatus !== 'OK')
+                      ? 'Sem banco funcional, o agente provisiona o servidor mas retém o deploy do WAR até o banco responder.' : '';
                   document.getElementById('cfgCentral').textContent = d.centralUrl;
                   document.getElementById('cfgHome').textContent = d.agentHome;
                   document.getElementById('cfgWf').textContent = d.wildflyHome;
@@ -1054,9 +1311,75 @@ public class LocalWebUiServer {
                   }
                   await loadActivity();
                 }
+                let dbLoaded = false;
+                async function loadDb() {
+                  if (dbLoaded) return;
+                  const r = await apiFetch('/api/db');
+                  if (!r || !r.ok) return;
+                  const d = await r.json();
+                  document.getElementById('dbUrl').value = d.url || '';
+                  document.getElementById('dbUser').value = d.user || '';
+                  dbLoaded = true;
+                }
+                function dbForm() {
+                  return JSON.stringify({
+                    url: document.getElementById('dbUrl').value.trim(),
+                    user: document.getElementById('dbUser').value.trim(),
+                    password: document.getElementById('dbPass').value
+                  });
+                }
+                async function testDb() {
+                  const out = document.getElementById('dbResult');
+                  out.textContent = 'Testando...';
+                  document.getElementById('btnDbTest').disabled = true;
+                  try {
+                    const r = await apiFetch('/api/db/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: dbForm() });
+                    if (!r) return;
+                    const d = await r.json().catch(() => ({}));
+                    out.textContent = r.ok ? ((d.ok ? '✓ ' : '✗ ') + d.description) : (d.error || ('Falha HTTP ' + r.status));
+                  } finally {
+                    document.getElementById('btnDbTest').disabled = false;
+                  }
+                }
+                async function saveDb() {
+                  const out = document.getElementById('dbResult');
+                  const r = await apiFetch('/api/db/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: dbForm() });
+                  if (!r) return;
+                  const d = await r.json().catch(() => ({}));
+                  out.textContent = r.ok ? 'Gravando — acompanhe em Ações Rápidas.' : (d.error || ('Falha HTTP ' + r.status));
+                  if (r.ok) document.getElementById('dbPass').value = '';
+                  await loadActivity();
+                }
+                async function uploadBundle() {
+                  const input = document.getElementById('bundleFile');
+                  const out = document.getElementById('bundleResult');
+                  if (!input.files || !input.files.length) { out.textContent = 'Selecione o arquivo .zip do pacote.'; return; }
+                  out.textContent = 'Enviando ' + input.files[0].name + '...';
+                  document.getElementById('btnBundle').disabled = true;
+                  try {
+                    const r = await apiFetch('/api/bundle/import', { method: 'POST', headers: { 'Content-Type': 'application/zip' }, body: input.files[0] });
+                    if (!r) return;
+                    const d = await r.json().catch(() => ({}));
+                    out.textContent = r.ok ? 'Pacote enviado — acompanhe em Ações Rápidas.' : (d.error || ('Falha HTTP ' + r.status));
+                    if (r.ok) input.value = '';
+                    await loadActivity();
+                  } finally {
+                    document.getElementById('btnBundle').disabled = false;
+                  }
+                }
+                async function exportReport() {
+                  const r = await apiFetch('/api/offline/report');
+                  if (!r || !r.ok) return;
+                  const blob = await r.blob();
+                  const a = document.createElement('a');
+                  a.href = URL.createObjectURL(blob);
+                  a.download = 'wonder-report-' + new Date().toISOString().substring(0, 10) + '.json';
+                  a.click();
+                  URL.revokeObjectURL(a.href);
+                }
                 async function refreshAll() {
                   if (!getToken()) { showAuth(''); return; }
-                  await Promise.all([loadStatus(), loadActivity(), loadLogs()]);
+                  await Promise.all([loadStatus(), loadActivity(), loadLogs(), loadDb()]);
                 }
                 refreshAll();
                 setInterval(() => { if (getToken()) loadActivity(); }, 3000);
