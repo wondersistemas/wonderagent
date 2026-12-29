@@ -163,6 +163,25 @@ Serviço com usuário específico (`--service-account`):
 
 ---
 
+## WildFly: "Address already in use" (8080/9990) após update
+
+Sintoma: `server.log` com `BindException: Address already in use`, um único `java.exe` vivo usando as portas,
+serviço `WildFly` em `Stopped` e no Application log eventos `.NET Runtime 1026` do `WildFlyService.exe` com
+`IOException ... WildFlyService.out.log because it is being used by another process`. É uma JVM órfã de
+um wrapper WinSW que morreu (ver *stop* em `docs/drivers/wildfly-driver.md`); as instâncias extras subidas pelos
+restarts do SCM é que falham por porta em uso.
+
+Agentes atuais encerram o órfão sozinhos no próximo deploy. Manualmente:
+
+```powershell
+Get-CimInstance Win32_Process -Filter "Name='java.exe'" | ? CommandLine -like '*\wildfly\jboss-modules.jar*' |
+  % { taskkill /F /T /PID $_.ProcessId }
+# cmd/powershell órfãos do launcher antigo (pai já morto) também podem ser encerrados
+sc.exe start WildFly
+```
+
+---
+
 ## Logs
 
 Localização: `C:\ProgramData\WonderAgent\logs\agent.log`

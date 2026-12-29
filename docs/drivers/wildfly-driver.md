@@ -33,7 +33,9 @@ O comportamento respeita `driver.wildfly.service-mode` e `driver.wildfly.service
 
 - **Modo Serviço (`service-mode: true`, padrão em produção Windows com WinSW)**:
   - **start**: `sc start <service-name>` no Windows (`systemctl start` no Linux) → aguarda `RUNNING` até `start-timeout-seconds`. O wrapper WinSW executa `wildfly-service-launcher.cmd`, que carrega `{wildfly.home}\.env` (com `disabledelayedexpansion` para preservar caracteres `!` em senhas) antes do `standalone.bat`.
-  - **stop**: `sc stop <service-name>` no Windows (`systemctl stop` no Linux) → aguarda `STOPPED` até `stop-timeout-seconds`.
+  - **stop** (Windows): com a porta de management aberta, envia `shutdown` pela management API (mesma chamada do modo direto) — a JVM sai com código 0, o launcher termina e o WinSW encerra o serviço como parada limpa. Só se a API falhar ou o processo não sair na metade de `stop-timeout-seconds` usa `sc stop`, e por último `forceKill`. O `sc stop` direto era frágil: o Ctrl+C do WinSW deixa o `cmd` do `standalone.bat` preso no prompt "Deseja finalizar o arquivo em lotes (S/N)?", o WinSW espera o `stoptimeout` (60s), mata só o `cmd` raiz e deixa `powershell`/`cmd` órfãos; o wrapper seguinte cai com `IOException` em `WildFlyService.out.log` em uso, a JVM nova fica órfã e cada restart do SCM sobe outra que falha com "Address already in use".
+  - **stop** (Linux): `systemctl stop` → aguarda `STOPPED` até `stop-timeout-seconds`.
+  - **start** com WildFly órfão: se o serviço está `STOPPED` mas há JVM desta `{wildfly.home}` viva, ela é encerrada (management API → `forceKill`) antes do `sc start`; se não morrer, o start falha em vez de subir uma segunda instância.
 - **Modo Direto (`service-mode: false`, dev/teste)**:
   - **start**: inicia `standalone.bat` (carregando `{wildfly.home}\.env` e descartando stdout/stderr para não bloquear pipes no Windows) ou `nohup standalone.sh` no Linux → aguarda `RUNNING`.
   - **stop**: `POST http://localhost:9990/management` `{"operation":"shutdown"}` (com Digest Auth usando `WILDFLY_MGMT_USER` / `WILDFLY_MGMT_PASSWORD` de `{wildfly.home}\.env`) → aguarda `STOPPED`.

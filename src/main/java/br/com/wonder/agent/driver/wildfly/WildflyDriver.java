@@ -271,6 +271,12 @@ public class WildflyDriver implements RuntimeDriver {
             log.info("Serviço Windows '{}' ainda em STOP_PENDING — aguardando conclusão antes de sc start", svc);
             waitForWindowsServiceNotStopping(svc, stopWaitCap);
         }
+        if (queryWindowsServiceState(svc) == ServiceState.STOPPED && isProcessAlive()
+                && !stopOrphanWildfly(svc, deadlineMs)) {
+            log.error("Não foi possível encerrar o WildFly órfão — serviço '{}' não será iniciado"
+                    + " para não subir uma segunda instância (porta em uso)", svc);
+            return false;
+        }
 
         CommandResult res = execServiceCommand(java.util.List.of("sc.exe", "start", svc), 30);
         if (res.exitCode() == 0) {
@@ -401,7 +407,7 @@ public class WildflyDriver implements RuntimeDriver {
                     execServiceCommand(java.util.List.of("systemctl", "stop", svc.toLowerCase()),
                             Math.max(5, stopTimeoutSeconds));
                 } else {
-                    execServiceCommand(java.util.List.of("sc.exe", "stop", svc), 15);
+                    return stopWindowsService(svc, deadlineMs);
                 }
             } else {
                 shutdownViaManagementApi();
@@ -409,9 +415,6 @@ public class WildflyDriver implements RuntimeDriver {
             int remainingSeconds = Math.max(1,
                     (int) Math.ceil((deadlineMs - System.currentTimeMillis()) / 1000.0));
             boolean stopped = waitForState(RuntimeState.STOPPED, remainingSeconds);
-            if (stopped && serviceMode && !isLinux()) {
-                stopped = waitForWindowsServiceStopped(effectiveServiceName(), deadlineMs);
-            }
             if (!stopped) {
                 log.error("WildFly não atingiu estado STOPPED em {}s — estado atual: {}",
                         stopTimeoutSeconds, detectStateWithoutNegativeCache());
@@ -421,6 +424,87 @@ public class WildflyDriver implements RuntimeDriver {
             log.error("Falha ao parar WildFly: {}", e.getMessage(), e);
             return false;
         }
+    }
+
+    /**
+     * Para o serviço Windows do WildFly preferindo o shutdown pela management API.
+     *
+     * <p>{@code sc stop} faz o WinSW mandar Ctrl+C ao launcher (cmd → powershell → cmd standalone.bat → java).
+     * O java encerra, mas o cmd do standalone.bat fica preso no prompt "Deseja finalizar o arquivo em lotes
+     * (S/N)?": o WinSW espera todo o {@code stoptimeout}, mata só o cmd raiz e deixa powershell/cmd órfãos
+     * segurando os pipes de log. O {@code sc start} seguinte sobe um WinSW que morre com IOException no
+     * {@code WildFlyService.out.log}/{@code err.log} em uso, deixando o java recém-iniciado órfão; o SCM aplica
+     * {@code onfailure=restart} e cada novo wrapper sobe outra JVM que falha com "Address already in use".
+     *
+     * <p>Com o shutdown via API o java sai com código 0, o standalone.bat termina normalmente, o launcher sai
+     * e o WinSW encerra o serviço como parada limpa (sem ação de falha). {@code sc stop} fica como fallback.
+     */
+    private boolean stopWindowsService(String svc, long deadlineMs) {
+        boolean shutdownRequested = false;
+        if (isManagementPortOpen()) {
+            try {
+                requestManagementShutdown();
+                shutdownRequested = true;
+            } catch (Exception e) {
+                log.warn("Shutdown via management API falhou ({}) — usando sc stop", e.getMessage());
+            }
+        }
+        if (shutdownRequested) {
+            // Metade do prazo para a JVM sair sozinha; o restante fica para o fallback sc stop/forceKill
+            long gracefulDeadline = System.currentTimeMillis()
+                    + Math.max(1_000L, (deadlineMs - System.currentTimeMillis()) / 2);
+            boolean javaStopped = waitForState(RuntimeState.STOPPED, secondsUntil(gracefulDeadline));
+            if (javaStopped && waitForWindowsServiceStopped(svc, gracefulDeadline)) {
+                return true;
+            }
+            log.warn("WildFly/serviço '{}' não encerrou após shutdown via management API — usando sc stop", svc);
+        }
+
+        ServiceState st = queryWindowsServiceState(svc);
+        if (st.isActiveOrTransitioning()) {
+            execServiceCommand(java.util.List.of("sc.exe", "stop", svc), 15);
+        }
+        boolean stopped = waitForState(RuntimeState.STOPPED, secondsUntil(deadlineMs))
+                && waitForWindowsServiceStopped(svc, deadlineMs);
+        if (!stopped && isProcessAlive()) {
+            log.warn("WildFly ainda em execução após parar o serviço '{}' — encerrando processo", svc);
+            stopped = forceKill() && waitForWindowsServiceStopped(svc, deadlineMs);
+        }
+        if (!stopped) {
+            log.error("WildFly não atingiu estado STOPPED em {}s — estado atual: {} (serviço: {})",
+                    stopTimeoutSeconds, detectStateWithoutNegativeCache(), queryWindowsServiceState(svc));
+        }
+        return stopped;
+    }
+
+    /**
+     * Encerra uma JVM do WildFly desta instalação que esteja rodando fora do serviço (wrapper WinSW morto
+     * ou processo iniciado manualmente). Sem isso o {@code sc start} sobe uma segunda JVM que falha por
+     * porta em uso e o SCM entra em loop de restart.
+     */
+    private boolean stopOrphanWildfly(String svc, long deadlineMs) {
+        log.warn("Serviço '{}' está parado, mas há um processo WildFly desta instalação em execução"
+                + " — encerrando antes de iniciar o serviço", svc);
+        if (isManagementPortOpen()) {
+            try {
+                requestManagementShutdown();
+                long cap = Math.min(deadlineMs, System.currentTimeMillis() + Math.max(1, stopTimeoutSeconds) * 1000L);
+                if (waitForState(RuntimeState.STOPPED, secondsUntil(cap))) {
+                    return true;
+                }
+            } catch (Exception e) {
+                log.warn("Shutdown do WildFly órfão via management API falhou: {}", e.getMessage());
+            }
+        }
+        return forceKill();
+    }
+
+    private static int secondsUntil(long deadlineMs) {
+        return Math.max(1, (int) Math.ceil((deadlineMs - System.currentTimeMillis()) / 1000.0));
+    }
+
+    void requestManagementShutdown() throws IOException, InterruptedException {
+        shutdownViaManagementApi();
     }
 
     @Override

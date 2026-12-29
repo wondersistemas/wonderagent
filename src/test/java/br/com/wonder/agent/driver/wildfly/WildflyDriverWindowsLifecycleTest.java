@@ -273,6 +273,168 @@ class WildflyDriverWindowsLifecycleTest {
         assertThat(scmQueries.get()).isGreaterThanOrEqualTo(3);
     }
 
+    private HttpServer startManagementStub() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
+        server.createContext("/management", ex -> {
+            byte[] body = "\"running\"".getBytes();
+            ex.sendResponseHeaders(200, body.length);
+            ex.getResponseBody().write(body);
+            ex.getResponseBody().close();
+        });
+        server.start();
+        return server;
+    }
+
+    @Test
+    void stop_windowsServiceMode_usaShutdownViaManagementApiSemScStop() throws Exception {
+        managementServer = startManagementStub();
+        AtomicBoolean javaAlive = new AtomicBoolean(true);
+        AtomicInteger shutdownCalls = new AtomicInteger();
+        List<List<String>> commands = new ArrayList<>();
+
+        WildflyDriver driver = new WildflyDriver() {
+            @Override boolean isLinux() { return false; }
+            @Override OptionalLong findWildflyPid() {
+                return javaAlive.get() ? OptionalLong.of(ProcessHandle.current().pid()) : OptionalLong.empty();
+            }
+            @Override OptionalLong findWildflyPidViaCim() { return OptionalLong.empty(); }
+            @Override OptionalLong findWildflyPidViaWmic() { return OptionalLong.empty(); }
+            @Override void requestManagementShutdown() {
+                shutdownCalls.incrementAndGet();
+                javaAlive.set(false);
+                managementServer.stop(0);
+            }
+            @Override CommandResult execServiceCommand(List<String> command, int timeoutSeconds) {
+                commands.add(command);
+                return new CommandResult(0, "");
+            }
+            @Override ServiceState queryWindowsServiceState(String svc) {
+                return javaAlive.get() ? ServiceState.RUNNING : ServiceState.STOPPED;
+            }
+        };
+        driver.wildflyHome = tempDir.toString();
+        driver.managementPort = managementServer.getAddress().getPort();
+        driver.deployPath = tempDir.toString();
+        driver.artifactName = "wnfe.war";
+        driver.stopTimeoutSeconds = 5;
+        driver.serviceMode = true;
+        driver.serviceName = "WildFly";
+        driver.statePollIntervalMs = 40L;
+
+        assertThat(driver.stop()).isTrue();
+        assertThat(shutdownCalls.get()).isEqualTo(1);
+        assertThat(commands).doesNotContain(List.of("sc.exe", "stop", "WildFly"));
+    }
+
+    @Test
+    void stop_windowsServiceMode_shutdownViaApiFalha_usaScStop() throws Exception {
+        managementServer = startManagementStub();
+        AtomicBoolean javaAlive = new AtomicBoolean(true);
+        List<List<String>> commands = new ArrayList<>();
+
+        WildflyDriver driver = new WildflyDriver() {
+            @Override boolean isLinux() { return false; }
+            @Override OptionalLong findWildflyPid() {
+                return javaAlive.get() ? OptionalLong.of(ProcessHandle.current().pid()) : OptionalLong.empty();
+            }
+            @Override OptionalLong findWildflyPidViaCim() { return OptionalLong.empty(); }
+            @Override OptionalLong findWildflyPidViaWmic() { return OptionalLong.empty(); }
+            @Override void requestManagementShutdown() throws java.io.IOException {
+                throw new java.io.IOException("HTTP 401");
+            }
+            @Override CommandResult execServiceCommand(List<String> command, int timeoutSeconds) {
+                commands.add(command);
+                if (command.equals(List.of("sc.exe", "stop", "WildFly"))) javaAlive.set(false);
+                return new CommandResult(0, "");
+            }
+            @Override ServiceState queryWindowsServiceState(String svc) {
+                return javaAlive.get() ? ServiceState.RUNNING : ServiceState.STOPPED;
+            }
+        };
+        driver.wildflyHome = tempDir.toString();
+        driver.managementPort = managementServer.getAddress().getPort();
+        driver.deployPath = tempDir.toString();
+        driver.artifactName = "wnfe.war";
+        driver.stopTimeoutSeconds = 5;
+        driver.serviceMode = true;
+        driver.serviceName = "WildFly";
+        driver.statePollIntervalMs = 40L;
+
+        assertThat(driver.stop()).isTrue();
+        assertThat(commands).contains(List.of("sc.exe", "stop", "WildFly"));
+    }
+
+    @Test
+    void start_windowsServiceMode_servicoParadoComWildflyOrfao_encerraOrfaoAntesDoScStart() throws Exception {
+        managementServer = startManagementStub();
+        AtomicBoolean orphanAlive = new AtomicBoolean(true);
+        AtomicBoolean serviceRunning = new AtomicBoolean(false);
+        List<String> events = new ArrayList<>();
+
+        WildflyDriver driver = new WildflyDriver() {
+            @Override boolean isLinux() { return false; }
+            @Override OptionalLong findWildflyPid() {
+                return orphanAlive.get() || serviceRunning.get()
+                        ? OptionalLong.of(ProcessHandle.current().pid()) : OptionalLong.empty();
+            }
+            @Override OptionalLong findWildflyPidViaCim() { return OptionalLong.empty(); }
+            @Override OptionalLong findWildflyPidViaWmic() { return OptionalLong.empty(); }
+            @Override void requestManagementShutdown() {
+                events.add("shutdown");
+                orphanAlive.set(false);
+            }
+            @Override CommandResult execServiceCommand(List<String> command, int timeoutSeconds) {
+                events.add(String.join(" ", command));
+                serviceRunning.set(true);
+                return new CommandResult(0, "START_PENDING");
+            }
+            @Override ServiceState queryWindowsServiceState(String svc) {
+                return serviceRunning.get() ? ServiceState.RUNNING : ServiceState.STOPPED;
+            }
+        };
+        driver.wildflyHome = tempDir.toString();
+        driver.managementPort = managementServer.getAddress().getPort();
+        driver.deployPath = tempDir.toString();
+        driver.artifactName = "wnfe.war";
+        driver.startTimeoutSeconds = 5;
+        driver.stopTimeoutSeconds = 5;
+        driver.serviceMode = true;
+        driver.serviceName = "WildFly";
+        driver.statePollIntervalMs = 40L;
+
+        assertThat(driver.start()).isTrue();
+        assertThat(events).containsExactly("shutdown", "sc.exe start WildFly");
+    }
+
+    @Test
+    void start_windowsServiceMode_orfaoQueNaoMorre_naoChamaScStart() {
+        List<List<String>> commands = new ArrayList<>();
+
+        WildflyDriver driver = new WildflyDriver() {
+            @Override boolean isLinux() { return false; }
+            @Override OptionalLong findWildflyPid() { return OptionalLong.of(ProcessHandle.current().pid()); }
+            @Override OptionalLong findWildflyPidViaCim() { return OptionalLong.empty(); }
+            @Override OptionalLong findWildflyPidViaWmic() { return OptionalLong.empty(); }
+            @Override public boolean forceKill() { return false; }
+            @Override CommandResult execServiceCommand(List<String> command, int timeoutSeconds) {
+                commands.add(command);
+                return new CommandResult(0, "");
+            }
+            @Override ServiceState queryWindowsServiceState(String svc) { return ServiceState.STOPPED; }
+        };
+        driver.wildflyHome = tempDir.toString();
+        driver.managementPort = 65500;
+        driver.deployPath = tempDir.toString();
+        driver.artifactName = "wnfe.war";
+        driver.startTimeoutSeconds = 5;
+        driver.serviceMode = true;
+        driver.serviceName = "WildFly";
+        driver.statePollIntervalMs = 40L;
+
+        assertThat(driver.start()).isFalse();
+        assertThat(commands).isEmpty();
+    }
+
     @Test
     void normalizeWildflyEnvValue_removeAspasExternasDeOpcoesMasPreservaSenhasComAspas() {
         assertThat(WildflyDriver.normalizeWildflyEnvValue("JAVA_OPTS", "\"-Xms1g -Xmx2g\""))
