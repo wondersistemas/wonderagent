@@ -18,6 +18,7 @@ Estado:  RUNNING
 Versão:  2.45.1
 Saúde:   OK
 ```
+Havendo [aplicações adicionais](../operations/additional-apps.md), lista também a versão e a saúde de cada uma.
 
 ### `detect`
 Detecta e imprime o estado do runtime sem tomar nenhuma ação. Útil para diagnóstico.
@@ -40,7 +41,8 @@ Consulta o servidor central e baixa nova versão do WAR se disponível, sem faze
 ```
 
 ### `deploy`
-Faz deploy do artefato WAR já baixado pelo comando `download`.
+Faz deploy do artefato WAR já baixado pelo comando `download`. Só o WAR principal: aplicações adicionais
+são baixadas e instaladas pelo ciclo (`verif_atualizacao` ou serviço).
 ```
 > wonderagent.exe deploy
 ```
@@ -208,6 +210,7 @@ Gera um pacote offline numa máquina com acesso ao Reposilite (usa `download.rep
 | `--artifact-id` | Padrão `wnfe-war` |
 | `--wildfly-version <v>` | Inclui o ZIP do WildFly (SNAPSHOT resolvido) |
 | `--jdk-version <v>` / `--jdk-platform` | Inclui o JDK (`windows-x64` padrão, ou `linux-x64`) |
+| `--extra <artifactId>[:<versão>]` | Inclui uma aplicação adicional (repetível). Sem versão, usa a última do mesmo banco do WAR |
 | `--client-id` / `--name` | Instalação de destino (informativo; aviso se divergir) |
 | `-o <arquivo>` | Padrão `wonder-bundle-<nome>-<versão>-<data>.zip` |
 

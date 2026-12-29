@@ -27,6 +27,18 @@ Sequência sem efeitos colaterais e nunca lança exceção:
 
 O WildFly processa o artefato via deployment scanner (`waitForDeploymentReady` valida `status=OK` com `enabled-time >= deployedAt`). Não depende de `jboss-cli.bat`, que não existe no WildFly slim provisionado.
 
+### Aplicações adicionais
+
+- `stageExtra()` (runtime no ar): valida o `artifactId` (sem ponto nem separador, diferente do WAR principal) e
+  copia para `.<artifactId>.staging`, que o scanner ignora.
+- `deployExtra()` (runtime parado): move o WAR atual para `<artifactId>.war.backup` (um único backup), publica o
+  novo e grava `.wonder-extra-<artifactId>.json` (versão, SHA-1, `healthPath`). Se falhar, devolve o anterior.
+- `detectState()` considera **só o WAR principal** ao decidir por `PARTIAL`: uma adicional com falha não pode
+  provocar `forceKill`.
+- `healthCheckExtra()`: deployment `OK` e HTTP 2xx, 3xx, 401 ou 403. Em falha, inclui o início do `.failed`.
+
+Ver [../operations/additional-apps.md](../operations/additional-apps.md).
+
 ## Start / Stop / ForceKill
 
 O comportamento respeita `driver.wildfly.service-mode` e `driver.wildfly.service-name` (padrão `WildFly`):

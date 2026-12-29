@@ -2,12 +2,18 @@ package br.com.wonder.agent.driver.wildfly;
 
 import br.com.wonder.agent.core.service.WinSwServiceManager;
 import br.com.wonder.agent.core.service.WinSwServiceManager.ServiceState;
+import br.com.wonder.agent.model.config.AdditionalArtifact;
 import br.com.wonder.agent.model.deploy.Artifact;
 import br.com.wonder.agent.model.deploy.DeployResult;
+import br.com.wonder.agent.model.deploy.ExtraDeploy;
 import br.com.wonder.agent.model.deploy.HealthStatus;
+import br.com.wonder.agent.model.deploy.InstalledExtra;
 import br.com.wonder.agent.model.driver.RuntimeDriver;
 import br.com.wonder.agent.model.state.RuntimeState;
 import br.com.wonder.agent.model.util.FileChecksum;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.module.paramnames.ParameterNamesModule;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Typed;
 import jakarta.inject.Named;
@@ -81,12 +87,19 @@ public class WildflyDriver implements RuntimeDriver {
     private static final long WINDOWS_NEGATIVE_PID_CACHE_TTL_MS = 10_000L;
     private static final int MIN_STOPPED_PROBES_BEFORE_EARLY_EXIT = 3;
 
+    private static final String EXTRA_MARKER_PREFIX = ".wonder-extra-";
+    private static final String EXTRA_MARKER_SUFFIX = ".json";
+    private static final ObjectMapper MARKER_MAPPER = new ObjectMapper()
+            .registerModule(new ParameterNamesModule())
+            .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+
     record CommandResult(int exitCode, String output) {}
 
     // Visíveis no pacote para testes determinísticos sem sleeps longos
     long statePollIntervalMs = 2_000L;
     long startSpawnGraceMs = 15_000L;
     long partialGraceMs = 6_000L;
+    long healthRetryIntervalMs = 10_000L;
 
     private volatile long cachedWindowsPid = -1L;
     private volatile long lastNegativeWindowsPidProbeMs = 0L;
@@ -739,25 +752,29 @@ public class WildflyDriver implements RuntimeDriver {
      */
     @Override
     public boolean waitForDeploymentReady(Instant deployedAt, int timeoutSeconds) {
+        return waitForDeploymentReady(artifactName, deployedAt, timeoutSeconds);
+    }
+
+    private boolean waitForDeploymentReady(String deployment, Instant deployedAt, int timeoutSeconds) {
         long deadline = System.currentTimeMillis() + (timeoutSeconds * 1000L);
         long deployedAtMs = deployedAt.toEpochMilli();
         while (System.currentTimeMillis() < deadline) {
-            DeploymentScanResult scan = queryDeploymentStatus();
+            DeploymentScanResult scan = queryDeploymentStatus(deployment);
             if (scan.enabledTime() >= deployedAtMs) {
                 if ("OK".equals(scan.status())) {
-                    log.info("Deployment confirmado pelo scanner: status=OK enabled-time={}", scan.enabledTime());
+                    log.info("Deployment {} confirmado pelo scanner: status=OK enabled-time={}", deployment, scan.enabledTime());
                     return true;
                 }
                 if ("FAILED".equals(scan.status())) {
-                    log.error("Deployment falhou no scanner: status=FAILED enabled-time={}", scan.enabledTime());
+                    log.error("Deployment {} falhou no scanner: status=FAILED enabled-time={}", deployment, scan.enabledTime());
                     return false;
                 }
             }
-            log.debug("waitForDeploymentReady: status={} enabled-time={} aguardando deployedAt={}",
-                    scan.status(), scan.enabledTime(), deployedAtMs);
+            log.debug("waitForDeploymentReady: {} status={} enabled-time={} aguardando deployedAt={}",
+                    deployment, scan.status(), scan.enabledTime(), deployedAtMs);
             try { Thread.sleep(2000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
         }
-        log.warn("waitForDeploymentReady: timeout após {}s sem confirmação do scanner", timeoutSeconds);
+        log.warn("waitForDeploymentReady: timeout após {}s sem confirmação do scanner para {}", timeoutSeconds, deployment);
         return false;
     }
 
@@ -775,11 +792,209 @@ public class WildflyDriver implements RuntimeDriver {
             }
             log.warn("Health check tentativa {}/{} falhou: {} — url={}", attempt, healthCheckRetries, last.details(), healthCheckUrl);
             if (attempt < healthCheckRetries) {
-                try { Thread.sleep(10_000); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); return last; }
+                try { Thread.sleep(healthRetryIntervalMs); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); return last; }
             }
         }
         log.error("Health check falhou em todas as {} tentativas — última falha: {}", healthCheckRetries, last.details());
         return last;
+    }
+
+    // ── Aplicações adicionais ─────────────────────────────────────────────────
+
+    @Override
+    public java.util.List<InstalledExtra> getInstalledExtras() {
+        Path dir = Path.of(deployPath);
+        if (!Files.isDirectory(dir)) return java.util.List.of();
+        try (var entries = Files.list(dir)) {
+            return entries
+                    .filter(p -> {
+                        String n = p.getFileName().toString();
+                        return n.startsWith(EXTRA_MARKER_PREFIX) && n.endsWith(EXTRA_MARKER_SUFFIX);
+                    })
+                    .map(this::readExtraMarker)
+                    .flatMap(Optional::stream)
+                    // WAR removido à mão: deixa de constar como instalado e volta a ser instalado se ainda desejado
+                    .filter(e -> Files.exists(dir.resolve(warName(e.artifactId()))))
+                    .sorted(java.util.Comparator.comparing(InstalledExtra::artifactId))
+                    .toList();
+        } catch (IOException e) {
+            log.warn("Não foi possível listar aplicações adicionais em {}: {}", dir, e.getMessage());
+            return java.util.List.of();
+        }
+    }
+
+    private Optional<InstalledExtra> readExtraMarker(Path marker) {
+        try {
+            InstalledExtra extra = MARKER_MAPPER.readValue(Files.readAllBytes(marker), InstalledExtra.class);
+            return AdditionalArtifact.isSafeId(extra.artifactId()) ? Optional.of(extra) : Optional.empty();
+        } catch (IOException e) {
+            log.warn("Marcador de aplicação adicional inválido ({}): {}", marker.getFileName(), e.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    @Override
+    public Optional<Path> getExtraArtifactPath(String artifactId) {
+        if (!AdditionalArtifact.isSafeId(artifactId)) return Optional.empty();
+        Path war = Path.of(deployPath, warName(artifactId));
+        return Files.exists(war) ? Optional.of(war) : Optional.empty();
+    }
+
+    @Override
+    public Optional<String> stageExtra(ExtraDeploy extra) {
+        Artifact artifact = extra.artifact();
+        String id = artifact.artifactId();
+        if (!AdditionalArtifact.isSafeId(id)) {
+            return Optional.of("artifactId inválido: " + id);
+        }
+        // Windows não diferencia maiúsculas em nomes de arquivo
+        if (warName(id).equalsIgnoreCase(artifactName)) {
+            return Optional.of("artifactId " + id + " colide com o WAR principal (" + artifactName + ")");
+        }
+        if (!Files.isDirectory(Path.of(deployPath))) {
+            return Optional.of("Diretório de deployments não existe: " + deployPath + " — WildFly não provisionado?");
+        }
+        Path staging = stagingPath(id);
+        try {
+            Files.copy(artifact.localFile(), staging, StandardCopyOption.REPLACE_EXISTING);
+            return Optional.empty();
+        } catch (IOException e) {
+            log.error("Falha ao preparar {} em {}", artifact.coordinates(), staging, e);
+            deleteQuietly(staging);
+            return Optional.of("Falha ao copiar artefato (" + e.getClass().getSimpleName() + "): " + e.getMessage());
+        }
+    }
+
+    @Override
+    public DeployResult deployExtra(ExtraDeploy extra) {
+        Instant start = Instant.now();
+        Artifact artifact = extra.artifact();
+        String id = artifact.artifactId();
+        Path target = Path.of(deployPath, warName(id));
+        Path staging = stagingPath(id);
+        try {
+            if (Files.exists(target)) {
+                // Um único backup por aplicação (os WARs têm de 50 a 90 MB)
+                Files.move(target, target.resolveSibling(warName(id) + ".backup"), StandardCopyOption.REPLACE_EXISTING);
+            }
+            Files.move(staging, target, StandardCopyOption.REPLACE_EXISTING);
+            // Mtime novo: o scanner só reavalia um WAR com .failed/.deployed se ele for mais recente que o marcador
+            Files.setLastModifiedTime(target, java.nio.file.attribute.FileTime.from(Instant.now()));
+            Files.write(extraMarker(id), MARKER_MAPPER.writeValueAsBytes(
+                    new InstalledExtra(id, artifact.version(), FileChecksum.sha1(target), extra.healthPath())));
+            log.info("Aplicação adicional {} copiada para {}", artifact.coordinates(), target);
+            return DeployResult.success(artifact.version(), Duration.between(start, Instant.now()),
+                    RuntimeState.STOPPED, RuntimeState.STOPPED).forArtifact(id);
+        } catch (IOException e) {
+            log.error("Falha ao instalar {} em {}", artifact.coordinates(), target, e);
+            restoreExtraBackup(id, target);
+            deleteQuietly(staging);
+            return DeployResult.failure(artifact.version(), Duration.between(start, Instant.now()),
+                    RuntimeState.STOPPED, RuntimeState.STOPPED,
+                    "Falha ao copiar artefato (" + e.getClass().getSimpleName() + "): " + e.getMessage()).forArtifact(id);
+        }
+    }
+
+    /** A troca falhou depois de mover o WAR atual para o backup: devolve a versão anterior ao lugar. */
+    private void restoreExtraBackup(String id, Path target) {
+        Path backup = target.resolveSibling(warName(id) + ".backup");
+        if (Files.exists(target) || !Files.exists(backup)) return;
+        try {
+            Files.move(backup, target);
+            log.info("Versão anterior de {} restaurada", id);
+        } catch (IOException e) {
+            log.warn("Não foi possível restaurar a versão anterior de {}: {}", id, e.getMessage());
+        }
+    }
+
+    @Override
+    public boolean waitForExtraReady(String artifactId, Instant deployedAt, int timeoutSeconds) {
+        return waitForDeploymentReady(warName(artifactId), deployedAt, timeoutSeconds);
+    }
+
+    /**
+     * Deployment OK no WildFly e, havendo {@code healthPath}, resposta HTTP 2xx, 3xx, 401 ou 403
+     * (página de login ou recurso protegido também indicam a aplicação no ar).
+     */
+    @Override
+    public HealthStatus healthCheckExtra(InstalledExtra extra) {
+        String war = warName(extra.artifactId());
+        String status = queryDeploymentStatus(war).status();
+        if (!"OK".equals(status)) {
+            return HealthStatus.unhealthy("Deployment " + war + ": "
+                    + (status != null ? status : "não encontrado no WildFly") + readFailedMarker(war));
+        }
+        if (extra.healthPath() == null || extra.healthPath().isBlank()) return HealthStatus.ok();
+        try {
+            // Mesmo host e porta do WAR principal: só o caminho muda
+            URI uri = URI.create(healthCheckUrl).resolve(extra.healthPath());
+            HttpClient client = HttpClient.newBuilder()
+                    .connectTimeout(Duration.ofSeconds(healthCheckTimeoutSeconds))
+                    .build();
+            HttpRequest request = HttpRequest.newBuilder().uri(uri)
+                    .timeout(Duration.ofSeconds(healthCheckTimeoutSeconds)).GET().build();
+            int code = client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
+            boolean up = (code >= 200 && code < 400) || code == 401 || code == 403;
+            return up ? HealthStatus.ok() : HealthStatus.unhealthy("HTTP " + code + " em " + extra.healthPath());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return HealthStatus.unhealthy("Health check interrompido");
+        } catch (Exception e) {
+            return HealthStatus.unhealthy("Health check falhou: " + e.getMessage());
+        }
+    }
+
+    @Override
+    public HealthStatus healthCheckExtraWithRetry(InstalledExtra extra) {
+        HealthStatus last = HealthStatus.unhealthy("nenhuma tentativa realizada");
+        for (int attempt = 1; attempt <= healthCheckRetries; attempt++) {
+            last = healthCheckExtra(extra);
+            if (last.healthy()) return last;
+            log.warn("Health check de {} tentativa {}/{} falhou: {}",
+                    extra.artifactId(), attempt, healthCheckRetries, last.details());
+            if (attempt < healthCheckRetries) {
+                try {
+                    Thread.sleep(healthRetryIntervalMs);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return last;
+                }
+            }
+        }
+        return last;
+    }
+
+    /** Início do {@code <war>.failed} gravado pelo scanner, para a causa chegar ao painel e ao central. */
+    private String readFailedMarker(String war) {
+        Path failed = Path.of(deployPath, war + ".failed");
+        try {
+            if (!Files.exists(failed)) return "";
+            String text = Files.readString(failed).trim().replaceAll("\\s+", " ");
+            return " — " + (text.length() > 300 ? text.substring(0, 300) + "..." : text);
+        } catch (IOException e) {
+            return "";
+        }
+    }
+
+    private static String warName(String artifactId) {
+        return artifactId + ".war";
+    }
+
+    private Path extraMarker(String artifactId) {
+        return Path.of(deployPath, EXTRA_MARKER_PREFIX + artifactId + EXTRA_MARKER_SUFFIX);
+    }
+
+    // Sem extensão .war: o scanner ignora
+    private Path stagingPath(String artifactId) {
+        return Path.of(deployPath, "." + artifactId + ".staging");
+    }
+
+    private static void deleteQuietly(Path file) {
+        try {
+            Files.deleteIfExists(file);
+        } catch (IOException e) {
+            log.debug("Não foi possível remover {}: {}", file, e.getMessage());
+        }
     }
 
     // ── Métodos privados ──────────────────────────────────────────────────────
@@ -988,10 +1203,10 @@ public class WildflyDriver implements RuntimeDriver {
         static DeploymentScanResult notReady() { return new DeploymentScanResult(null, -1); }
     }
 
-    private DeploymentScanResult queryDeploymentStatus() {
+    private DeploymentScanResult queryDeploymentStatus(String deployment) {
         try {
             String base = "http://localhost:" + managementPort
-                    + "/management/deployment/" + artifactName;
+                    + "/management/deployment/" + deployment;
             String statusVal = managementGet(base + "?operation=attribute&name=status");
             if (statusVal == null) return DeploymentScanResult.notReady();
             String enabledTimeStr = managementGet(base + "?operation=attribute&name=enabled-time");
@@ -1028,6 +1243,8 @@ public class WildflyDriver implements RuntimeDriver {
      * agente fica sempre FAILED e o estado, PARTIAL.
      */
     private void warnAboutForeignDeployments() {
+        var managed = getInstalledExtras().stream().map(e -> warName(e.artifactId()))
+                .collect(java.util.stream.Collectors.toSet());
         try (var entries = Files.list(Path.of(deployPath))) {
             var foreign = entries
                     .map(f -> f.getFileName().toString())
@@ -1035,6 +1252,7 @@ public class WildflyDriver implements RuntimeDriver {
                         String lower = n.toLowerCase();
                         return (lower.endsWith(".war") || lower.endsWith(".ear") || lower.endsWith(".jar"))
                                 && !n.equals(artifactName)
+                                && !managed.contains(n)
                                 && !n.startsWith(artifactName + ".backup-");
                     })
                     .sorted()
@@ -1051,7 +1269,9 @@ public class WildflyDriver implements RuntimeDriver {
     }
 
     private boolean hasFailedDeployment() {
-        DeploymentScanResult scan = queryDeploymentStatus();
+        // Só o WAR principal: uma aplicação adicional com falha não pode tornar o runtime PARTIAL
+        // (o ciclo seguinte faria forceKill e derrubaria o wnfe).
+        DeploymentScanResult scan = queryDeploymentStatus(artifactName);
         // STOPPED indica deployment desabilitado — tratamos como falha para ir para PARTIAL
         return "FAILED".equals(scan.status()) || "STOPPED".equals(scan.status());
     }

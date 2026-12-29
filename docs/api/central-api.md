@@ -59,6 +59,14 @@ Retorna o estado desejado para esta instalação.
   "agentVersion": "1.1.0",
   "agentUrl": "http://192.168.0.86:8082/wnfe-releases/br/com/wonder/wonderagent/1.1.0/wonderagent-1.1.0.exe",
   "agentSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "additionalArtifacts": [
+    {
+      "artifactId": "probuswebr2",
+      "version": "2.45.713",
+      "warUrl": "http://192.168.0.86:8082/wnfe-releases/br/com/wonder/probuswebr2/2.45.713/probuswebr2-2.45.713.war",
+      "healthPath": "/probuswebr2/sessions/login"
+    }
+  ],
   "deployConfig": {
     "deployPath": "C:/wildfly/standalone/deployments",
     "healthCheckUrl": "http://localhost:8080/probusweb/health",
@@ -84,6 +92,7 @@ Retorna o estado desejado para esta instalação.
 | `agentUrl` | string\|null | URL de download do novo `wonderagent.exe` para auto-update |
 | `agentSha256` | string\|null | Checksum SHA-256 (64 hex) do novo `wonderagent.exe` (**obrigatório** quando `agentVersion`/`agentUrl` são enviados) |
 | `deployConfig` | object | Parâmetros de deploy e health check |
+| `additionalArtifacts` | array\|null | Aplicações adicionais no mesmo runtime. Ausente, vazio ou sem uma aplicação = não gerenciá-la (o que está instalado **não é removido**). `artifactId` (`[A-Za-z0-9_-]`, até 64) é o nome do WAR e o contexto; `healthPath` é relativo ao host de `driver.wildfly.health-check-url`. Definição inválida é ignorada e reportada no status. Ver [additional-apps.md](../operations/additional-apps.md) |
 
 **Resposta 204 (sem corpo):** instalação cadastrada, mas sem desired-state completo no central
 (`artifactId`, `version` ou `warUrl` vazios — caso normal logo após o cadastro automático). O agente
@@ -133,7 +142,10 @@ Relatório de estado enviado pelo agente a cada ciclo de poll.
     "dbHost": "//10.0.0.20:1521/ORCL",
     "runAsUser": "SYSTEM",
     "agentMode": "online"
-  }
+  },
+  "artifacts": [
+    { "artifactId": "probuswebr2", "installedVersion": "2.45.713", "healthy": true, "healthDetails": null }
+  ]
 }
 ```
 
@@ -153,6 +165,7 @@ Relatório de estado enviado pelo agente a cada ciclo de poll.
 | `dbStatus` | string\|null | `NOT_CONFIGURED` (sem `DB_URL`), `UNREACHABLE` (falha de conexão/login, timeout 10s), `NO_VERSION` (conectou, sem `id_versaodb`), `OK` |
 | `pendingReason` | string\|null | `AGUARDANDO_BANCO`: há WAR novo, mas o deploy está retido até o banco responder (`agent.deploy.require-db=true`). **Não é falha** — não gera `deploy-results` |
 | `serverInfo` | object\|null | Inventário do servidor, coletado a cada ciclo (troca de IP/hostname aparece sozinha no central). `dbHost` nunca inclui usuário/senha. `machineId`: `MachineGuid` do Windows ou `/etc/machine-id` |
+| `artifacts` | array\|null | Aplicações adicionais instaladas (mesmo as que o central deixou de gerenciar) e as que falharam antes do deploy neste ciclo (`installedVersion: null`, motivo em `healthDetails`). `null` = agente que ainda não as conhece |
 
 **Resposta:** `204 No Content`
 
@@ -172,9 +185,14 @@ Detalhe de uma tentativa de deploy. Enviado apenas quando o resultado muda
   "durationSeconds": 47,
   "stateBefore": "RUNNING",
   "stateAfter": "RUNNING",
-  "failureReason": null
+  "failureReason": null,
+  "artifactId": null
 }
 ```
+
+`artifactId`: `null` = WAR principal; preenchido = aplicação adicional. Nas adicionais, sucesso e falha são
+enviados (elas não aparecem em `lastDeployResult`); no WAR principal, só a falha.
+`stateBefore`/`stateAfter` são `null` quando a adicional falhou antes de o runtime ser parado.
 
 **Resposta:** `204 No Content`
 
@@ -222,6 +240,7 @@ Ver [operations/offline.md](../operations/offline.md).
 ```
 manifest.json
 war/<artifactId>-<versão>.war
+extra/<artifactId>-<versão>.war          # uma por aplicação adicional
 wildfly/wildfly-provisioning-<versão>-dist.zip
 jdk/graalvm-community-<versão>-<windows-x64.zip|linux-x64.tar.gz>
 ```
@@ -241,11 +260,15 @@ jdk/graalvm-community-<versão>-<windows-x64.zip|linux-x64.tar.gz>
   "deployConfig": null,
   "files": [
     { "path": "war/wnfe-war-2.45.9.war", "type": "war", "sha256": "<64 hex>", "size": 123456 }
-  ]
+  ],
+  "additionalArtifacts": null
 }
 ```
 
 - Todo componente é opcional (pacote só com WAR é válido); `null` na versão = componente ausente.
+- `additionalArtifacts`: `[{artifactId, version, warUrl: null, healthPath}]`, cada uma com exatamente um arquivo
+  `type: extra-war` em `extra/<artifactId>-<versão>.war`. Só nesse caso `formatVersion` é `2`; sem
+  adicionais continua `1`, aceito por agentes antigos.
 - No máximo um arquivo por `type` (`war`, `wildfly`, `jdk`); SHA-256 e tamanho obrigatórios e
   conferidos na importação (arquivo divergente → pacote rejeitado, nada é aplicado).
 - `formatVersion` maior que o suportado pelo agente → rejeitado (atualize o agente).
@@ -257,7 +280,7 @@ jdk/graalvm-community-<versão>-<windows-x64.zip|linux-x64.tar.gz>
 
 JSON importado no dashboard do central ("Importar relatório"); mantém inventário e histórico
 de instalações sem rede. Rejeitado se `clientId` for de outra instalação. Reimportar o mesmo
-relatório não duplica o histórico (deduplicação por `deployedAt` + `version`).
+relatório não duplica o histórico (deduplicação por `deployedAt` + `version` + `artifactId`).
 
 ```json
 {

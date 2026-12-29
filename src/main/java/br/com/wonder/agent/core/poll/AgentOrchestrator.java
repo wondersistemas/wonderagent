@@ -17,10 +17,15 @@ import br.com.wonder.agent.model.util.FileChecksum;
 import br.com.wonder.agent.core.provision.JdkProvisioner;
 import br.com.wonder.agent.core.provision.WildflyProvisioner;
 import br.com.wonder.agent.core.update.AgentSelfUpdater;
+import br.com.wonder.agent.model.config.AdditionalArtifact;
 import br.com.wonder.agent.model.config.AgentStatusReport;
+import br.com.wonder.agent.model.config.ArtifactStatus;
 import br.com.wonder.agent.model.config.DesiredState;
 import br.com.wonder.agent.model.deploy.Artifact;
 import br.com.wonder.agent.model.deploy.DeployResult;
+import br.com.wonder.agent.model.deploy.ExtraDeploy;
+import br.com.wonder.agent.model.deploy.HealthStatus;
+import br.com.wonder.agent.model.deploy.InstalledExtra;
 import br.com.wonder.agent.model.driver.RuntimeDriver;
 import br.com.wonder.agent.model.state.RuntimeState;
 import io.quarkus.runtime.ShutdownEvent;
@@ -39,7 +44,12 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.function.Supplier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -122,6 +132,9 @@ public class AgentOrchestrator {
     private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
 
     private volatile ScheduledExecutorService scheduler;
+
+    /** Falhas antes do deploy (definição inválida, download) por aplicação adicional, no último ciclo. */
+    private final Map<String, String> extraErrors = new LinkedHashMap<>();
 
     void onShutdown(@Observes ShutdownEvent event) {
         shuttingDown.set(true);
@@ -332,10 +345,19 @@ public class AgentOrchestrator {
     /**
      * @param restartRuntime o WildFly estava rodando e foi parado pelo provisionamento (JDK ou
      *                       WildFly) — precisa ser reiniciado se nenhum deploy o fizer
+     * @param extras         aplicações adicionais a instalar; falha nelas não altera {@code succeeded}
      */
-    private record UpdateOutcome(boolean succeeded, Optional<Artifact> artifact, boolean restartRuntime) {
-        UpdateOutcome(boolean succeeded, Optional<Artifact> artifact) { this(succeeded, artifact, false); }
+    private record UpdateOutcome(boolean succeeded, Optional<Artifact> artifact, boolean restartRuntime,
+                                 ExtrasOutcome extras) {
+        UpdateOutcome(boolean succeeded, Optional<Artifact> artifact) {
+            this(succeeded, artifact, false, ExtrasOutcome.NONE);
+        }
         static UpdateOutcome failed() { return new UpdateOutcome(false, Optional.empty()); }
+    }
+
+    /** @param ready baixadas e prontas para o deploy; {@code failed} = ao menos uma não pôde ser preparada */
+    private record ExtrasOutcome(List<ExtraDeploy> ready, boolean failed) {
+        static final ExtrasOutcome NONE = new ExtrasOutcome(List.of(), false);
     }
 
     private UpdateOutcome checkForUpdate(Consumer<String> progress) {
@@ -365,8 +387,16 @@ public class AgentOrchestrator {
                     (v, p) -> wildflyProvisioner.ensureVersion(v, p),
                     progress);
 
-            WarDownloadOutcome war = checkAndDownloadWar(desired, true, progress);
-            return new UpdateOutcome(war.succeeded() && !prov.failed(), war.artifact(), prov.restartRuntime());
+            WarDownloadOutcome war = checkAndDownloadWar(desired, progress);
+            boolean succeeded = war.succeeded() && !prov.failed();
+            // Com o principal ou o provisionamento em falha não haverá deploy neste ciclo: não baixa as adicionais
+            ExtrasOutcome extras = succeeded
+                    ? checkExtras(desired.additionalArtifacts(), extra -> onlineExtra(extra, progress), progress)
+                    : ExtrasOutcome.NONE;
+            if (war.artifact().isEmpty() && extras.ready().isEmpty()) {
+                reportStatus(driver.getInstalledVersion(), null);
+            }
+            return new UpdateOutcome(succeeded, war.artifact(), prov.restartRuntime(), extras);
         } catch (Exception e) {
             log.error("Erro ao verificar atualização", e);
             progress.accept("ERRO: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
@@ -405,8 +435,10 @@ public class AgentOrchestrator {
                     progress);
 
             Optional<Artifact> war = offlineWar(state, progress);
-            if (war.isEmpty()) reportStatus(driver.getInstalledVersion(), null);
-            return new UpdateOutcome(!prov.failed(), war, prov.restartRuntime());
+            ExtrasOutcome extras = prov.failed() ? ExtrasOutcome.NONE
+                    : checkExtras(m.extras(), extra -> offlineExtra(state, extra, progress), progress);
+            if (war.isEmpty() && extras.ready().isEmpty()) reportStatus(driver.getInstalledVersion(), null);
+            return new UpdateOutcome(!prov.failed(), war, prov.restartRuntime(), extras);
         } catch (Exception e) {
             log.error("Erro no ciclo offline", e);
             progress.accept("ERRO: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
@@ -435,6 +467,81 @@ public class AgentOrchestrator {
             progress.accept("Nova versão no pacote: " + (installed != null ? installed : "(nenhuma)") + " → " + m.version());
         }
         return Optional.of(new Artifact(m.artifactId(), m.version(), null, war));
+    }
+
+    @FunctionalInterface
+    private interface ExtraResolver {
+        /** @return o WAR local a instalar, ou vazio se a aplicação já está na versão desejada */
+        Optional<Artifact> resolve(AdditionalArtifact extra) throws Exception;
+    }
+
+    /**
+     * Decide quais aplicações adicionais precisam de deploy. Cada uma é isolada: a falha de uma não
+     * impede as demais nem o WAR principal. As que não constam em {@code desired} não são removidas.
+     */
+    private ExtrasOutcome checkExtras(List<AdditionalArtifact> desired, ExtraResolver resolver,
+                                      Consumer<String> progress) {
+        extraErrors.clear();
+        if (desired == null || desired.isEmpty()) return ExtrasOutcome.NONE;
+        Map<String, ExtraDeploy> ready = new LinkedHashMap<>();
+        for (AdditionalArtifact extra : desired) {
+            if (extra == null) continue;
+            try {
+                String invalid = extra.validationError();
+                if (invalid != null) throw new IllegalArgumentException(invalid);
+                resolver.resolve(extra).ifPresent(a ->
+                        ready.putIfAbsent(extra.artifactId(), new ExtraDeploy(a, extra.healthPath())));
+            } catch (Exception e) {
+                String reason = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                // O motivo real (ex: HTTP 404) está na causa e é o que o operador precisa ver no central
+                if (e.getCause() != null && e.getCause().getMessage() != null) reason += " — " + e.getCause().getMessage();
+                log.error("Aplicação adicional {} ignorada neste ciclo: {}", extra.artifactId(), reason, e);
+                progress.accept("ERRO em " + extra.artifactId() + ": " + reason);
+                extraErrors.put(String.valueOf(extra.artifactId()), reason);
+            }
+        }
+        return new ExtrasOutcome(List.copyOf(ready.values()), !extraErrors.isEmpty());
+    }
+
+    private Optional<InstalledExtra> installedExtra(String artifactId) {
+        return driver.getInstalledExtras().stream().filter(e -> e.artifactId().equals(artifactId)).findFirst();
+    }
+
+    private Optional<Artifact> onlineExtra(AdditionalArtifact extra, Consumer<String> progress)
+            throws ArtifactDownloader.DownloadException {
+        if (extra.warUrl() == null || extra.warUrl().isBlank()) {
+            throw new IllegalArgumentException("warUrl vazio no desired-state");
+        }
+        Optional<InstalledExtra> installed = installedExtra(extra.artifactId());
+        String installedVersion = installed.map(InstalledExtra::version).orElse(null);
+        String label = extra.artifactId() + ": ";
+        if (isUpToDate(label, extra.version(), installedVersion, extra.warUrl(),
+                () -> installed.map(InstalledExtra::sha1), progress)) {
+            return Optional.empty();
+        }
+        announceNewVersion(label, installedVersion, extra.version(), progress);
+        Artifact artifact = artifactDownloader.downloadExtra(extra, progress,
+                driver.getExtraArtifactPath(extra.artifactId()));
+        progress.accept(label + "download concluído.");
+        return Optional.of(artifact);
+    }
+
+    private Optional<Artifact> offlineExtra(OfflineDesiredState state, AdditionalArtifact extra,
+                                            Consumer<String> progress) {
+        String file = state.extraWarFiles() != null ? state.extraWarFiles().get(extra.artifactId()) : null;
+        if (file == null || !Files.isRegularFile(Path.of(file))) {
+            throw new IllegalStateException("WAR do pacote não encontrado (" + file + ") — importe o pacote novamente");
+        }
+        Path war = Path.of(file);
+        Optional<InstalledExtra> installed = installedExtra(extra.artifactId());
+        if (installed.isPresent() && extra.version().equals(installed.get().version())
+                && installed.get().sha1() != null && installed.get().sha1().equals(FileChecksum.sha1OrNull(war))) {
+            progress.accept(extra.artifactId() + ": já está na versão do pacote: " + extra.version());
+            return Optional.empty();
+        }
+        progress.accept(extra.artifactId() + ": nova versão no pacote: "
+                + installed.map(InstalledExtra::version).orElse("(nenhuma)") + " → " + extra.version());
+        return Optional.of(new Artifact(extra.artifactId(), extra.version(), null, war));
     }
 
     /**
@@ -513,7 +620,7 @@ public class AgentOrchestrator {
                 progress.accept(NO_DESIRED_STATE_MESSAGE);
                 return true;
             }
-            return checkAndDownloadWar(desired.get(), false, progress).succeeded();
+            return checkAndDownloadWar(desired.get(), progress).succeeded();
         } catch (Exception e) {
             log.error("Erro ao baixar atualização do artefato", e);
             progress.accept("ERRO: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
@@ -523,60 +630,17 @@ public class AgentOrchestrator {
 
     private record WarDownloadOutcome(boolean succeeded, Optional<Artifact> artifact) {}
 
-    private WarDownloadOutcome checkAndDownloadWar(DesiredState desired, boolean reportToCentral,
-                                                   Consumer<String> progress) {
+    private WarDownloadOutcome checkAndDownloadWar(DesiredState desired, Consumer<String> progress) {
         String installedVersion = driver.getInstalledVersion();
         log.trace("update: desiredVersion={} installedVersion={} warUrl={}",
                 desired.version(), installedVersion, desired.warUrl());
 
-        if (desired.version().equals(installedVersion)) {
-            String zsyncUrl = desired.warUrl().replaceAll("\\.war$", ".zsync");
-            log.trace("Versões iguais — verificando checksum via .zsync: {}", zsyncUrl);
-
-            Optional<String> remoteChecksum = zsyncChecksumReader.readSha1(zsyncUrl);
-            Optional<String> localChecksum  = driver.getInstalledChecksum()
-                    .or(() -> artifactDownloader.readCachedSha1(desired.warUrl()));
-            log.trace("Checksum remoto: {} | Checksum local (deploy+cache): {}",
-                    remoteChecksum.orElse("ausente"), localChecksum.orElse("ausente"));
-
-            boolean checksumMatch = remoteChecksum.isPresent() && localChecksum.isPresent()
-                    && remoteChecksum.get().equals(localChecksum.get());
-            boolean remoteUnavailable = remoteChecksum.isEmpty();
-
-            if (checksumMatch) {
-                log.debug("Versão {} e checksum SHA-1 conferem — sem atualização necessária", installedVersion);
-                progress.accept("Já está na última versão: " + installedVersion);
-                if (reportToCentral) reportStatus(desired.version(), null);
-                return new WarDownloadOutcome(true, Optional.empty());
-            }
-
-            if (remoteUnavailable) {
-                log.debug("Checksum remoto indisponível — confiando apenas na versão {}", installedVersion);
-                progress.accept("Já está na última versão: " + installedVersion);
-                if (reportToCentral) reportStatus(desired.version(), null);
-                return new WarDownloadOutcome(true, Optional.empty());
-            }
-
-            // checksum remoto disponível mas local ausente (deploy manual ou versão anterior do agente)
-            // ou checksums divergem — força re-download
-            if (localChecksum.isEmpty()) {
-                log.warn("Checksum local ausente para versão {} — forçando re-download para garantir integridade",
-                        installedVersion);
-                progress.accept("Checksum local ausente para versão " + installedVersion + " — forçando re-download");
-            } else {
-                log.warn("Versão {} instalada mas checksum diverge (remote={} local={}) — forçando re-deploy",
-                        installedVersion, remoteChecksum.get(), localChecksum.get());
-                progress.accept("Checksum diverge para versão " + installedVersion + " — forçando re-download");
-            }
+        if (isUpToDate("", desired.version(), installedVersion, desired.warUrl(),
+                () -> driver.getInstalledChecksum().or(() -> artifactDownloader.readCachedSha1(desired.warUrl())),
+                progress)) {
+            return new WarDownloadOutcome(true, Optional.empty());
         }
-
-        log.info("Atualização disponível: {} → {}", installedVersion, desired.version());
-        if (installedVersion == null) {
-            progress.accept("Nova versão disponível: " + desired.version() + " (nenhuma versão instalada)");
-        } else {
-            progress.accept("Nova versão disponível: " + installedVersion + " → " + desired.version());
-        }
-        progress.accept("Iniciando download...");
+        announceNewVersion("", installedVersion, desired.version(), progress);
 
         try {
             Artifact artifact = artifactDownloader.download(toArtifact(desired), progress,
@@ -586,9 +650,58 @@ public class AgentOrchestrator {
         } catch (ArtifactDownloader.DownloadException e) {
             log.error("Falha no download do artefato: {}", e.getMessage(), e);
             progress.accept("ERRO no download: " + e.getMessage());
-            if (reportToCentral) reportStatus(installedVersion, null);
             return new WarDownloadOutcome(false, Optional.empty());
         }
+    }
+
+    private void announceNewVersion(String label, String installedVersion, String desiredVersion,
+                                    Consumer<String> progress) {
+        log.info("{}Atualização disponível: {} → {}", label, installedVersion, desiredVersion);
+        progress.accept(label + "Nova versão disponível: " + (installedVersion == null
+                ? desiredVersion + " (nenhuma versão instalada)" : installedVersion + " → " + desiredVersion));
+        progress.accept(label + "Iniciando download...");
+    }
+
+    /**
+     * Mesma versão e mesmo SHA-1 do {@code .zsync} remoto. Sem checksum remoto confia na versão; sem
+     * checksum local, ou se divergirem, força novo download.
+     *
+     * @param label prefixo das mensagens (vazio para o WAR principal)
+     */
+    private boolean isUpToDate(String label, String desiredVersion, String installedVersion, String warUrl,
+                               Supplier<Optional<String>> localChecksumSupplier, Consumer<String> progress) {
+        if (!desiredVersion.equals(installedVersion)) return false;
+
+        String zsyncUrl = warUrl.replaceAll("\\.war$", ".zsync");
+        log.trace("{}Versões iguais — verificando checksum via .zsync: {}", label, zsyncUrl);
+        Optional<String> remoteChecksum = zsyncChecksumReader.readSha1(zsyncUrl);
+        Optional<String> localChecksum = localChecksumSupplier.get();
+        log.trace("{}Checksum remoto: {} | Checksum local (deploy+cache): {}", label,
+                remoteChecksum.orElse("ausente"), localChecksum.orElse("ausente"));
+
+        if (remoteChecksum.isEmpty()) {
+            log.debug("{}Checksum remoto indisponível — confiando apenas na versão {}", label, installedVersion);
+            progress.accept(label + "Já está na última versão: " + installedVersion);
+            return true;
+        }
+        if (localChecksum.isPresent() && remoteChecksum.get().equals(localChecksum.get())) {
+            log.debug("{}Versão {} e checksum SHA-1 conferem — sem atualização necessária", label, installedVersion);
+            progress.accept(label + "Já está na última versão: " + installedVersion);
+            return true;
+        }
+
+        // checksum remoto disponível mas local ausente (deploy manual ou versão anterior do agente)
+        // ou checksums divergem — força re-download
+        if (localChecksum.isEmpty()) {
+            log.warn("{}Checksum local ausente para versão {} — forçando re-download para garantir integridade",
+                    label, installedVersion);
+            progress.accept(label + "Checksum local ausente para versão " + installedVersion + " — forçando re-download");
+        } else {
+            log.warn("{}Versão {} instalada mas checksum diverge (remote={} local={}) — forçando re-deploy",
+                    label, installedVersion, remoteChecksum.get(), localChecksum.get());
+            progress.accept(label + "Checksum diverge para versão " + installedVersion + " — forçando re-download");
+        }
+        return false;
     }
 
     /**
@@ -616,26 +729,63 @@ public class AgentOrchestrator {
         }
     }
 
+    /**
+     * Deploy das aplicações adicionais, junto com o WAR principal quando ele também mudou.
+     *
+     * @param main null se só as adicionais mudaram
+     * @return {@code true} se tudo terminou com sucesso
+     */
+    private boolean deployWithExtras(Artifact main, List<ExtraDeploy> extras, Consumer<String> progress) {
+        try {
+            progress.accept("Aplicando deploy (" + (main != null ? "WAR principal, " : "")
+                    + String.join(", ", extras.stream().map(e -> e.artifact().artifactId()).toList()) + ")...");
+            DeployPipeline.PipelineResult result = deployPipeline.executeAll(main, extras);
+            String finalVersion = driver.getInstalledVersion();
+            if (result.main() != null) announceResult("", result.main(), progress);
+            for (DeployResult r : result.extras()) announceResult(r.artifactId() + ": ", r, progress);
+            reportStatus(finalVersion, result.main(), result.extras(), probeDb(), null);
+            return result.success();
+        } catch (Exception e) {
+            log.error("Erro inesperado no deploy com aplicações adicionais", e);
+            progress.accept("ERRO: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
+            return false;
+        }
+    }
+
+    private static void announceResult(String label, DeployResult result, Consumer<String> progress) {
+        progress.accept(result.success()
+                ? label + "Nova versão instalada com sucesso: " + result.version()
+                : label + "FALHA no deploy da versão " + result.version()
+                        + (result.failureReason() != null ? ": " + result.failureReason() : ""));
+    }
+
     /** @return {@code true} se o ciclo terminou sem falha */
     private boolean doPoll(Consumer<String> progress) {
         UpdateOutcome outcome = checkForUpdate(progress);
-        if (outcome.succeeded() && outcome.artifact().isPresent()) {
-            Artifact artifact = outcome.artifact().get();
+        List<ExtraDeploy> extras = outcome.extras().ready();
+        if (outcome.succeeded() && (outcome.artifact().isPresent() || !extras.isEmpty())) {
+            Artifact artifact = outcome.artifact().orElse(null);
             DbProbe db = requireDb ? probeDb() : null;
             if (db != null && !db.isOk()) {
                 // Instalação parcial: WAR fica em cache e o deploy é refeito quando o banco responder.
                 // Não é falha — sem FAILURE, sem rollback, sem deploy-result no central.
-                log.info("Deploy da versão {} retido: banco {}", artifact.version(), db.describe());
-                progress.accept("Deploy da versão " + artifact.version() + " aguardando banco de dados ("
+                String what = artifact != null ? "da versão " + artifact.version()
+                        : "de " + String.join(", ", extras.stream().map(e -> e.artifact().coordinates()).toList());
+                log.info("Deploy {} retido: banco {}", what, db.describe());
+                progress.accept("Deploy " + what + " aguardando banco de dados ("
                         + db.describe() + "). O WAR fica em cache; o deploy ocorre quando o banco responder.");
                 if (!restartRuntimeIfNeeded(outcome, progress)) return false;
-                reportStatus(driver.getInstalledVersion(), null, db, PENDING_DB);
-                return true;
+                reportStatus(driver.getInstalledVersion(), null, List.of(), db, PENDING_DB);
+                return !outcome.extras().failed();
             }
             // O DeployPipeline reinicia o runtime — cobre também o restart pós-provisionamento
-            return deployArtifact(artifact, progress);
+            boolean deployed = extras.isEmpty() ? deployArtifact(artifact, progress)
+                    : deployWithExtras(artifact, extras, progress);
+            if (!deployed && extras.isEmpty()) return false;
+            // Se todas as adicionais falharam antes do stop, o pipeline não religou o runtime
+            return restartRuntimeIfNeeded(outcome, progress) && deployed && !outcome.extras().failed();
         }
-        return restartRuntimeIfNeeded(outcome, progress) && outcome.succeeded();
+        return restartRuntimeIfNeeded(outcome, progress) && outcome.succeeded() && !outcome.extras().failed();
     }
 
     /** @return {@code false} se o WildFly precisava voltar após o provisionamento e não voltou */
@@ -668,10 +818,25 @@ public class AgentOrchestrator {
     }
 
     private void reportStatus(String installedVersion, DeployResult lastResult) {
-        reportStatus(installedVersion, lastResult, probeDb(), null);
+        reportStatus(installedVersion, lastResult, List.of(), probeDb(), null);
     }
 
-    private void reportStatus(String installedVersion, DeployResult lastResult, DbProbe db, String pendingReason) {
+    /** Aplicações adicionais instaladas (mesmo as que o central deixou de gerenciar) e as que falharam no ciclo. */
+    private List<ArtifactStatus> extrasStatus() {
+        List<ArtifactStatus> list = new ArrayList<>();
+        Map<String, String> errors = new LinkedHashMap<>(extraErrors);
+        for (InstalledExtra extra : driver.getInstalledExtras()) {
+            HealthStatus health = driver.healthCheckExtra(extra);
+            String error = errors.remove(extra.artifactId());
+            String details = error != null ? "Falha ao atualizar: " + error : health.details();
+            list.add(new ArtifactStatus(extra.artifactId(), extra.version(), health.healthy(), details));
+        }
+        errors.forEach((id, error) -> list.add(new ArtifactStatus(id, null, false, error)));
+        return list;
+    }
+
+    private void reportStatus(String installedVersion, DeployResult lastResult, List<DeployResult> extraResults,
+                              DbProbe db, String pendingReason) {
         RuntimeState state = driver.detectState();
         boolean healthy = driver.healthCheck().healthy();
         String dbVersion = db.isOk() ? db.dbVersion() : null;
@@ -688,7 +853,8 @@ public class AgentOrchestrator {
                 jdkProvisioner != null ? jdkProvisioner.installedVersion().orElse(null) : null,
                 db.status().name(),
                 pendingReason,
-                serverInfoCollector != null ? serverInfoCollector.collect() : null
+                serverInfoCollector != null ? serverInfoCollector.collect() : null,
+                extrasStatus()
         );
 
         if (isOffline()) {
@@ -696,6 +862,7 @@ public class AgentOrchestrator {
             if (offlineStore != null) {
                 offlineStore.recordStatus(report);
                 if (lastResult != null) offlineStore.recordDeployResult(lastResult);
+                extraResults.forEach(offlineStore::recordDeployResult);
             }
             return;
         }
@@ -706,12 +873,16 @@ public class AgentOrchestrator {
             log.warn("Falha ao reportar status ao servidor central: {}", e.getMessage());
         }
 
-        if (lastResult != null && !lastResult.success()) {
-            try {
-                centralClient.reportDeployResult(clientId(), lastResult);
-            } catch (Exception e) {
-                log.warn("Falha ao reportar resultado de deploy ao servidor central: {}", e.getMessage());
-            }
+        if (lastResult != null && !lastResult.success()) sendDeployResult(lastResult);
+        // As adicionais não têm lastDeployResult no status: o sucesso também vai como deploy-result
+        extraResults.forEach(this::sendDeployResult);
+    }
+
+    private void sendDeployResult(DeployResult result) {
+        try {
+            centralClient.reportDeployResult(clientId(), result);
+        } catch (Exception e) {
+            log.warn("Falha ao reportar resultado de deploy ao servidor central: {}", e.getMessage());
         }
     }
 

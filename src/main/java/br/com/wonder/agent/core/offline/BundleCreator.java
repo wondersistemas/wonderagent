@@ -5,6 +5,7 @@ import br.com.wonder.agent.core.provision.JdkProvisioner;
 import br.com.wonder.agent.core.provision.ReposiliteMetadataClient;
 import br.com.wonder.agent.core.provision.WildflyProvisioner;
 import br.com.wonder.agent.model.bundle.BundleManifest;
+import br.com.wonder.agent.model.config.AdditionalArtifact;
 import br.com.wonder.agent.model.deploy.Artifact;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -23,6 +24,7 @@ import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.function.Consumer;
 import java.util.zip.ZipEntry;
@@ -39,6 +41,11 @@ public class BundleCreator {
 
     /** Grupo Maven do WAR no Reposilite. */
     static final String WAR_GROUP_PATH = "br/com/wonder";
+
+    /** Health check das aplicações adicionais conhecidas — mesmo catálogo de AdditionalApp no wonder-central. */
+    static final Map<String, String> KNOWN_HEALTH_PATHS = Map.of(
+            "probuswebr2", "/probuswebr2/sessions/login",
+            "WMobileServer", "/WMobileServer/status");
 
     @Inject ArtifactDownloader artifactDownloader;
     @Inject WildflyProvisioner wildflyProvisioner;
@@ -66,7 +73,15 @@ public class BundleCreator {
             String jdkPlatform,     // windows-x64 (padrão) / linux-x64
             String clientId,
             String installationName,
-            Path output) {}
+            Path output,
+            List<String> extras) {  // "<artifactId>[:<versão>]"; sem versão, o último build do mesmo banco do WAR
+        public CreateRequest(String artifactId, String warVersion, String dbVersion, String wildflyVersion,
+                             String jdkVersion, String jdkPlatform, String clientId, String installationName,
+                             Path output) {
+            this(artifactId, warVersion, dbVersion, wildflyVersion, jdkVersion, jdkPlatform, clientId,
+                    installationName, output, List.of());
+        }
+    }
 
     public Path create(CreateRequest req, Consumer<String> progress) throws Exception {
         String artifactId = req.artifactId() != null && !req.artifactId().isBlank() ? req.artifactId() : "wnfe-war";
@@ -79,17 +94,24 @@ public class BundleCreator {
         }
         String platform = req.jdkPlatform() != null && !req.jdkPlatform().isBlank() ? req.jdkPlatform() : "windows-x64";
 
-        if (blank(warVersion) && blank(req.wildflyVersion()) && blank(req.jdkVersion())) {
-            throw new IllegalArgumentException("Informe ao menos --war-version/--db-version, --wildfly-version ou --jdk-version");
+        List<AdditionalArtifact> extras = resolveExtras(req, warVersion, progress);
+
+        if (blank(warVersion) && blank(req.wildflyVersion()) && blank(req.jdkVersion()) && extras.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Informe ao menos --war-version/--db-version, --wildfly-version, --jdk-version ou --extra");
         }
 
         List<Part> parts = new ArrayList<>();
         if (!blank(warVersion)) {
-            String warUrl = repositoryUrl.stripTrailing().replaceAll("/+$", "") + "/" + repoPath + "/" + WAR_GROUP_PATH
-                    + "/" + artifactId + "/" + warVersion + "/" + artifactId + "-" + warVersion + ".war";
+            String warUrl = warUrl(artifactId, warVersion);
             progress.accept("Baixando WAR " + warVersion + "...");
             Artifact a = artifactDownloader.download(new Artifact(artifactId, warVersion, warUrl, null), progress, Optional.empty());
             parts.add(new Part(BundleManifest.TYPE_WAR, "war/" + artifactId + "-" + warVersion + ".war", a.localFile()));
+        }
+        for (AdditionalArtifact extra : extras) {
+            progress.accept("Baixando " + extra.artifactId() + " " + extra.version() + "...");
+            Artifact a = artifactDownloader.downloadExtra(extra, progress, Optional.empty());
+            parts.add(new Part(BundleManifest.TYPE_EXTRA_WAR, BundleManifest.extraEntryName(extra), a.localFile()));
         }
         if (!blank(req.wildflyVersion())) {
             progress.accept("Baixando WildFly " + req.wildflyVersion() + "...");
@@ -104,12 +126,57 @@ public class BundleCreator {
 
         Path out = req.output() != null ? req.output() : Path.of(defaultFileName(req.installationName(), warVersion));
         final String resolvedWar = warVersion;
+        // Sem a URL: o WAR vai no pacote e o endereço interno do Reposilite não interessa ao destino
+        List<AdditionalArtifact> manifestExtras = extras.isEmpty() ? null : extras.stream()
+                .map(e -> new AdditionalArtifact(e.artifactId(), e.version(), null, e.healthPath())).toList();
         writeBundle(out, parts, files -> new BundleManifest(
-                BundleManifest.CURRENT_FORMAT, Instant.now(), "wonderagent bundle create",
+                BundleManifest.formatFor(extras), Instant.now(), "wonderagent bundle create",
                 blankToNull(req.clientId()), blankToNull(req.installationName()),
                 artifactId, blankToNull(resolvedWar), blankToNull(req.wildflyVersion()), blankToNull(req.jdkVersion()),
-                blank(req.jdkVersion()) ? null : platform, null, files), progress);
+                blank(req.jdkVersion()) ? null : platform, null, files, manifestExtras), progress);
         return out;
+    }
+
+    private String warUrl(String artifactId, String version) {
+        return repositoryUrl.stripTrailing().replaceAll("/+$", "") + "/" + repoPath + "/" + WAR_GROUP_PATH
+                + "/" + artifactId + "/" + version + "/" + artifactId + "-" + version + ".war";
+    }
+
+    private List<AdditionalArtifact> resolveExtras(CreateRequest req, String warVersion, Consumer<String> progress)
+            throws Exception {
+        if (req.extras() == null) return List.of();
+        List<AdditionalArtifact> result = new ArrayList<>();
+        for (String spec : req.extras()) {
+            String[] parts = spec.strip().split(":", 2);
+            String id = parts[0];
+            String version = parts.length > 1 ? parts[1] : null;
+            if (!AdditionalArtifact.isSafeId(id)) throw new IllegalArgumentException("--extra inválido: " + spec);
+            if (result.stream().anyMatch(e -> e.artifactId().equalsIgnoreCase(id))) {
+                throw new IllegalArgumentException("--extra repetido: " + id);
+            }
+            if (blank(version)) {
+                String db = extraDbVersion(req.dbVersion(), warVersion);
+                if (db == null) {
+                    throw new IllegalArgumentException("Informe a versão em --extra " + id
+                            + ":<versão> ou use --db-version/--war-version");
+                }
+                version = metadataClient.resolveLatestWithPrefix(repositoryUrl, repoPath, WAR_GROUP_PATH, id,
+                        "2." + db, username, password.orElse(""));
+                progress.accept("  " + id + ": " + version);
+            }
+            AdditionalArtifact extra = new AdditionalArtifact(id, version, warUrl(id, version), KNOWN_HEALTH_PATHS.get(id));
+            if (extra.validationError() != null) throw new IllegalArgumentException(extra.validationError());
+            result.add(extra);
+        }
+        return List.copyOf(result);
+    }
+
+    /** Versão do banco das adicionais: a informada ou o segundo segmento da versão do WAR (2.<db>.<patch>). */
+    static String extraDbVersion(String dbVersion, String warVersion) {
+        if (!blank(dbVersion)) return dbVersion.strip();
+        if (blank(warVersion)) return null;
+        String[] seg = warVersion.split("[.]");
+        return seg.length >= 3 && "2".equals(seg[0]) ? seg[1] : null;
     }
 
     record Part(String type, String entryName, Path source) {}

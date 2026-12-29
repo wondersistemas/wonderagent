@@ -32,6 +32,10 @@ public interface RuntimeDriver {
 5. **`getInstalledVersion()` lê do `.wonder-version`** — arquivo escrito pelo
    `deploy()` no diretório de deploy. Não deve consultar o runtime ao vivo.
 
+6. **Aplicações adicionais são opcionais** — `getInstalledExtras`, `stageExtra`, `deployExtra`,
+   `waitForExtraReady` e `healthCheckExtra` têm implementação padrão que recusa o deploy. `stageExtra` roda com
+   o runtime no ar; `deployExtra` assume STOPPED. Falha nelas nunca muda o resultado de `detectState()`.
+
 ## Registro CDI
 
 Cada driver é um bean `@ApplicationScoped`. A seleção do driver ativo é feita

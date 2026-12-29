@@ -1,9 +1,11 @@
 package br.com.wonder.agent.core.offline;
 
+import br.com.wonder.agent.core.download.ArtifactDownloader;
 import br.com.wonder.agent.core.identity.AgentIdentity;
 import br.com.wonder.agent.core.provision.JdkProvisioner;
 import br.com.wonder.agent.core.provision.WildflyProvisioner;
 import br.com.wonder.agent.model.bundle.BundleManifest;
+import br.com.wonder.agent.model.config.AdditionalArtifact;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
@@ -17,8 +19,11 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.time.Instant;
+import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
@@ -40,7 +45,8 @@ public class BundleImporter {
     private static final Pattern SAFE_VERSION = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,63}");
     private static final Pattern SAFE_FILE = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,127}");
     private static final Set<String> KNOWN_TYPES = Set.of(
-            BundleManifest.TYPE_WAR, BundleManifest.TYPE_WILDFLY, BundleManifest.TYPE_JDK);
+            BundleManifest.TYPE_WAR, BundleManifest.TYPE_WILDFLY, BundleManifest.TYPE_JDK,
+            BundleManifest.TYPE_EXTRA_WAR);
     private static final int MAX_MANIFEST_BYTES = 1024 * 1024;
 
     @Inject OfflineStore store;
@@ -68,25 +74,30 @@ public class BundleImporter {
             Path cache = Path.of(tempDir);
             Files.createDirectories(cache);
             String warFile = null;
+            Map<String, String> extraFiles = new LinkedHashMap<>();
 
             for (BundleManifest.BundleFile f : manifest.files()) {
                 ZipEntry entry = zip.getEntry(f.path());
                 if (entry == null || entry.isDirectory()) {
                     throw new BundleException("Arquivo listado no manifesto ausente no pacote: " + f.path());
                 }
-                String targetName = targetName(manifest, f);
-                Path target = cache.resolve(targetName);
+                AdditionalArtifact extra = BundleManifest.TYPE_EXTRA_WAR.equals(f.type()) ? extraFor(manifest, f) : null;
+                String targetName = extra != null ? extra.warFileName() : targetName(manifest, f);
+                Path dir = extra != null
+                        ? Files.createDirectories(cache.resolve(ArtifactDownloader.EXTRAS_DIR)) : cache;
+                Path target = dir.resolve(targetName);
                 progress.accept("  " + f.type() + ": " + f.path() + " → " + target);
                 String sha1 = copyVerified(zip, entry, f, target);
                 if (BundleManifest.TYPE_WAR.equals(f.type()) || BundleManifest.TYPE_JDK.equals(f.type())) {
                     // .sha1 ao lado: cache de checksum do WAR (ArtifactDownloader) e validação do JDK no applyFromCache
                     Files.writeString(target.resolveSibling(targetName + ".sha1"), sha1);
                 }
+                if (extra != null) extraFiles.put(extra.artifactId(), target.toAbsolutePath().toString());
                 if (BundleManifest.TYPE_WAR.equals(f.type())) warFile = target.toAbsolutePath().toString();
             }
 
             OfflineDesiredState state = new OfflineDesiredState(manifest, Instant.now(),
-                    bundle.getFileName().toString(), warFile);
+                    bundle.getFileName().toString(), warFile, extraFiles);
             store.saveDesiredState(state);
             progress.accept("Pacote importado: " + describe(manifest));
             log.info("Pacote offline {} importado: {}", bundle.getFileName(), describe(manifest));
@@ -103,6 +114,9 @@ public class BundleImporter {
         if (m.version() != null) sb.append("WAR ").append(m.version());
         if (m.wildflyVersion() != null) sb.append(sb.isEmpty() ? "" : ", ").append("WildFly ").append(m.wildflyVersion());
         if (m.jdkVersion() != null) sb.append(sb.isEmpty() ? "" : ", ").append("JDK ").append(m.jdkVersion());
+        for (AdditionalArtifact e : m.extras()) {
+            sb.append(sb.isEmpty() ? "" : ", ").append(e.artifactId()).append(' ').append(e.version());
+        }
         return sb.isEmpty() ? "(vazio)" : sb.toString();
     }
 
@@ -133,10 +147,12 @@ public class BundleImporter {
             if (f.sha256() == null || !f.sha256().matches("[0-9a-fA-F]{64}")) {
                 throw new BundleException("SHA-256 ausente ou inválido para " + f.path());
             }
-            if (m.files().stream().filter(o -> o.type().equals(f.type())).count() > 1) {
+            if (!BundleManifest.TYPE_EXTRA_WAR.equals(f.type())
+                    && m.files().stream().filter(o -> f.type().equals(o.type())).count() > 1) {
                 throw new BundleException("Mais de um arquivo do tipo " + f.type() + " no pacote");
             }
         }
+        validateExtras(m);
         requireVersion(m, BundleManifest.TYPE_WAR, m.version());
         requireVersion(m, BundleManifest.TYPE_WILDFLY, m.wildflyVersion());
         requireVersion(m, BundleManifest.TYPE_JDK, m.jdkVersion());
@@ -150,6 +166,33 @@ public class BundleImporter {
                         + " — gere o pacote com --jdk-platform " + mine);
             }
         }
+    }
+
+    /** Cada aplicação adicional tem exatamente um arquivo, e vice-versa. */
+    private static void validateExtras(BundleManifest m) throws BundleException {
+        Set<String> expected = new HashSet<>();
+        Set<String> ids = new HashSet<>();
+        for (AdditionalArtifact extra : m.extras()) {
+            String invalid = extra == null ? "entrada vazia" : extra.validationError();
+            if (invalid != null) throw new BundleException("Aplicação adicional inválida no pacote: " + invalid);
+            if (!ids.add(extra.artifactId().toLowerCase(Locale.ROOT))) {
+                throw new BundleException("Aplicação adicional repetida no pacote: " + extra.artifactId());
+            }
+            expected.add(BundleManifest.extraEntryName(extra));
+        }
+        for (BundleManifest.BundleFile f : m.files()) {
+            if (BundleManifest.TYPE_EXTRA_WAR.equals(f.type()) && !expected.remove(f.path())) {
+                throw new BundleException("Arquivo " + f.path() + " não corresponde a uma aplicação adicional do manifesto");
+            }
+        }
+        if (!expected.isEmpty()) {
+            throw new BundleException("Aplicação adicional sem arquivo no pacote: " + String.join(", ", expected));
+        }
+    }
+
+    private static AdditionalArtifact extraFor(BundleManifest m, BundleManifest.BundleFile f) throws BundleException {
+        return m.extras().stream().filter(e -> BundleManifest.extraEntryName(e).equals(f.path())).findFirst()
+                .orElseThrow(() -> new BundleException("Aplicação adicional não encontrada no manifesto: " + f.path()));
     }
 
     private static void requireVersion(BundleManifest m, String type, String version) throws BundleException {

@@ -1,5 +1,6 @@
 package br.com.wonder.agent.core.offline;
 
+import br.com.wonder.agent.model.config.AdditionalArtifact;
 import br.com.wonder.agent.core.identity.AgentIdentity;
 import br.com.wonder.agent.core.provision.JdkProvisioner;
 import br.com.wonder.agent.model.bundle.BundleManifest;
@@ -171,5 +172,71 @@ class BundleImporterTest {
         assertThat(report.status().installedVersion()).isEqualTo("2.0.0");
         String json = OfflineStore.MAPPER.writeValueAsString(report);
         assertThat(OfflineStore.MAPPER.readValue(json, OfflineReport.class).clientId()).isEqualTo("abc");
+    }
+
+    // ── Aplicações adicionais (formato 2) ────────────────────────────────────
+
+    private Path bundleComExtras(List<AdditionalArtifact> extras, List<BundleCreator.Part> parts) throws Exception {
+        Path out = tmp.resolve("bundle-extras.zip");
+        BundleCreator.writeBundle(out, parts, files -> new BundleManifest(BundleManifest.formatFor(extras), Instant.now(),
+                "teste", "abc", "Cliente", null, null, null, null, null, null, files, extras), m -> {});
+        return out;
+    }
+
+    @Test
+    void extras_vaoParaSubpastaEConstamNoEstado() throws Exception {
+        var r2 = new AdditionalArtifact("probuswebr2", "2.828.713", null, "/probuswebr2/sessions/login");
+        var mob = new AdditionalArtifact("WMobileServer", "2.828.16.592", null, "/WMobileServer/status");
+        Path bundle = bundleComExtras(List.of(r2, mob), List.of(
+                new BundleCreator.Part("extra-war", "extra/probuswebr2-2.828.713.war", source("r2", "r2")),
+                new BundleCreator.Part("extra-war", "extra/WMobileServer-2.828.16.592.war", source("mob", "mob"))));
+
+        importer.importBundle(bundle, progress::add);
+
+        Path war = cache.resolve("extras/probuswebr2-2.828.713.war");
+        assertThat(war).hasContent("r2");
+        OfflineDesiredState loaded = importer.store.loadDesiredState().orElseThrow();
+        assertThat(loaded.warFile()).isNull();
+        assertThat(loaded.manifest().formatVersion()).isEqualTo(2);
+        assertThat(loaded.manifest().extras()).containsExactly(r2, mob);
+        assertThat(loaded.extraWarFiles()).containsEntry("probuswebr2", war.toAbsolutePath().toString()).hasSize(2);
+    }
+
+    @Test
+    void extras_inconsistentesOuPerigosos_rejeitaSemTocarNoCache() throws Exception {
+        var ok = new AdditionalArtifact("app", "1.0", null, null);
+        var evil = new AdditionalArtifact("../app", "1.0", null, null);
+        var evilHealth = new AdditionalArtifact("app", "1.0", null, "//evil.test/x");
+        var part = new BundleCreator.Part("extra-war", "extra/app-1.0.war", source("a", "a"));
+        var other = new BundleCreator.Part("extra-war", "extra/outro-1.0.war", source("o", "o"));
+
+        assertThatThrownBy(() -> importer.importBundle(bundleComExtras(List.of(evil), List.of(part)), m -> {}))
+                .hasMessageContaining("artifactId inválido");
+        assertThatThrownBy(() -> importer.importBundle(bundleComExtras(List.of(evilHealth), List.of(part)), m -> {}))
+                .hasMessageContaining("healthPath inválido");
+        assertThatThrownBy(() -> importer.importBundle(bundleComExtras(List.of(ok), List.of(part, other)), m -> {}))
+                .hasMessageContaining("não corresponde");
+        assertThatThrownBy(() -> importer.importBundle(bundleComExtras(List.of(ok), List.of(
+                new BundleCreator.Part("jdk", "jdk/x.zip", source("j", "j")))), m -> {}))
+                .hasMessageContaining("sem arquivo");
+        try (var files = Files.list(cache)) {
+            assertThat(files.toList()).isEmpty();
+        }
+    }
+
+    @Test
+    void doisArquivosDoMesmoTipo_continuaRejeitado() throws Exception {
+        Path bundle = bundleWith(List.of(new BundleCreator.Part("war", "war/a-1.war", source("a", "a")),
+                new BundleCreator.Part("war", "war/b-1.war", source("b", "b"))), "1", null, null, null);
+        assertThatThrownBy(() -> importer.importBundle(bundle, progress::add)).hasMessageContaining("Mais de um arquivo");
+    }
+
+    @Test
+    void semExtras_mantemFormato1ParaAgentesAntigos() {
+        assertThat(BundleManifest.formatFor(null)).isEqualTo(1);
+        assertThat(BundleManifest.formatFor(List.of())).isEqualTo(1);
+        assertThat(BundleCreator.extraDbVersion(null, "2.828.5")).isEqualTo("828");
+        assertThat(BundleCreator.extraDbVersion("827", "2.828.5")).isEqualTo("827");
+        assertThat(BundleCreator.extraDbVersion(null, "2.999")).isNull();
     }
 }

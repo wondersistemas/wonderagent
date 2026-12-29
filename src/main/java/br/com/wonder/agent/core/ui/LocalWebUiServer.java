@@ -416,6 +416,15 @@ public class LocalWebUiServer {
         payload.put("installedVersion", installedVersion);
         payload.put("healthy", health != null && health.healthy());
         payload.put("healthDetails", health != null ? health.details() : "Indisponível");
+        payload.put("extras", driver.getInstalledExtras().stream().map(extra -> {
+            HealthStatus h = driver.healthCheckExtra(extra);
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("artifactId", extra.artifactId());
+            item.put("version", extra.version());
+            item.put("healthy", h.healthy());
+            item.put("details", h.details());
+            return item;
+        }).toList());
         payload.put("dbVersion", db.isOk() ? db.dbVersion() : null);
         payload.put("dbStatus", db.status().name());
         payload.put("dbDescription", db.describe());
@@ -1087,6 +1096,11 @@ public class LocalWebUiServer {
                     <div class="card"><div class="label">Versão Agente</div><div class="val" id="agentVersion">-</div><div class="sub" id="pollInterval">-</div></div>
                   </div>
 
+                  <div class="card hidden" id="extrasCard">
+                    <div class="label">Aplicações adicionais</div>
+                    <div id="extrasList" style="margin-top:8px;"></div>
+                  </div>
+
                   <div class="card">
                     <div class="row">
                       <div class="label">Ações Rápidas</div>
@@ -1230,6 +1244,14 @@ public class LocalWebUiServer {
                   document.getElementById('serviceMode').textContent = d.serviceMode ? 'Modo Serviço Windows' : 'Modo Direto (standalone.bat)';
                   document.getElementById('installedVersion').textContent = d.installedVersion || '(não instalado)';
                   document.getElementById('healthDetails').textContent = d.healthy ? 'Health check OK' : (d.healthDetails || 'Indisponível');
+                  const extras = d.extras || [];
+                  document.getElementById('extrasCard').classList.toggle('hidden', extras.length === 0);
+                  document.getElementById('extrasList').replaceChildren(...extras.map(x => {
+                    const el = document.createElement('div');
+                    el.textContent = `${x.artifactId} ${x.version} — ` + (x.healthy ? 'OK' : ('FALHA: ' + (x.details || 'sem detalhes')));
+                    if (!x.healthy) el.style.color = '#fca5a5';
+                    return el;
+                  }));
                   document.getElementById('dbVersion').textContent = d.dbVersion || '(não configurado)';
                   document.getElementById('jdkVersion').textContent = d.jdkVersion || '(não gerenciado)';
                   document.getElementById('agentVersion').textContent = d.agentVersion;

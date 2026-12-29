@@ -1,5 +1,7 @@
 package br.com.wonder.agent.driver.wildfly;
 
+import br.com.wonder.agent.model.deploy.InstalledExtra;
+import br.com.wonder.agent.model.deploy.ExtraDeploy;
 import br.com.wonder.agent.model.deploy.Artifact;
 import br.com.wonder.agent.model.deploy.DeployResult;
 import br.com.wonder.agent.model.state.RuntimeState;
@@ -264,8 +266,126 @@ class WildflyDriverDeployTest {
     }
 
     private void setField(Object target, String fieldName, Object value) throws Exception {
-        var field = target.getClass().getDeclaredField(fieldName);
+        var field = WildflyDriver.class.getDeclaredField(fieldName);
         field.setAccessible(true);
         field.set(target, value);
+    }
+
+    // ── Aplicações adicionais ────────────────────────────────────────────────
+
+    private ExtraDeploy extra(String id, String version, String content) throws IOException {
+        Path src = artifactDir.resolve("src-" + version + ".war");
+        Files.writeString(src, content);
+        return new ExtraDeploy(new Artifact(id, version, null, src), "/" + id + "/ok");
+    }
+
+    private void deployment(String war, String status) {
+        managementServer.createContext("/management/deployment/" + war, ex -> {
+            byte[] body = (ex.getRequestURI().getQuery().contains("enabled-time") ? "" + System.currentTimeMillis()
+                    : "\"" + status + "\"").getBytes();
+            ex.sendResponseHeaders(200, body.length);
+            ex.getResponseBody().write(body);
+            ex.close();
+        });
+    }
+
+    @Test
+    void deployExtra_instalaAoLadoDoPrincipalEGravaMarcador() throws Exception {
+        Files.writeString(tempDir.resolve("wnfe.war"), "wnfe");
+        ExtraDeploy v1 = extra("probuswebr2", "2.828.713", "r2-v1");
+
+        assertThat(driver.stageExtra(v1)).isEmpty();
+        assertThat(tempDir.resolve("probuswebr2.war")).doesNotExist(); // preparo não publica
+        DeployResult r = driver.deployExtra(v1);
+
+        assertThat(r.success()).isTrue();
+        assertThat(r.artifactId()).isEqualTo("probuswebr2");
+        assertThat(tempDir.resolve("probuswebr2.war")).hasContent("r2-v1");
+        assertThat(tempDir.resolve("wnfe.war")).hasContent("wnfe");
+        assertThat(driver.getInstalledVersion()).isNull(); // não toca no marcador do principal
+        assertThat(driver.getInstalledExtras()).singleElement().satisfies(e -> {
+            assertThat(e.version()).isEqualTo("2.828.713");
+            assertThat(e.sha1()).isEqualTo(br.com.wonder.agent.model.util.FileChecksum.sha1(tempDir.resolve("probuswebr2.war")));
+            assertThat(e.healthPath()).isEqualTo("/probuswebr2/ok");
+        });
+
+        ExtraDeploy v2 = extra("probuswebr2", "2.828.714", "r2-v2");
+        assertThat(driver.stageExtra(v2)).isEmpty();
+        driver.deployExtra(v2);
+        assertThat(tempDir.resolve("probuswebr2.war")).hasContent("r2-v2");
+        assertThat(tempDir.resolve("probuswebr2.war.backup")).hasContent("r2-v1");
+    }
+
+    @Test
+    void stageExtra_rejeitaIdsPerigososEColisaoComOPrincipal() throws Exception {
+        for (String id : new String[]{"../evil", "a/b", "a\\b", "wnfe.war", "", "..", "C:x"}) {
+            assertThat(driver.stageExtra(extra(id, "1", "x"))).as(id).isPresent();
+        }
+        assertThat(driver.stageExtra(extra("WNFE", "1", "x"))).hasValueSatisfying(m -> assertThat(m).contains("colide"));
+        try (var files = Files.list(tempDir)) {
+            assertThat(files.toList()).isEmpty();
+        }
+    }
+
+    @Test
+    void deployExtra_semArquivoPreparado_restauraAVersaoAnterior() throws Exception {
+        ExtraDeploy v1 = extra("probuswebr2", "2.828.713", "r2-v1");
+        driver.stageExtra(v1);
+        driver.deployExtra(v1);
+
+        DeployResult r = driver.deployExtra(extra("probuswebr2", "2.828.714", "r2-v2")); // sem stageExtra
+
+        assertThat(r.success()).isFalse();
+        assertThat(tempDir.resolve("probuswebr2.war")).hasContent("r2-v1");
+        assertThat(driver.getInstalledExtras().get(0).version()).isEqualTo("2.828.713");
+    }
+
+    @Test
+    void getInstalledExtras_warRemovidoManualmente_naoConstaComoInstalado() throws Exception {
+        ExtraDeploy v1 = extra("probuswebr2", "2.828.713", "r2");
+        driver.stageExtra(v1);
+        driver.deployExtra(v1);
+        Files.delete(tempDir.resolve("probuswebr2.war"));
+        assertThat(driver.getInstalledExtras()).isEmpty();
+    }
+
+    @Test
+    void adicionalComFalha_naoTornaORuntimePartial() throws Exception {
+        driver = new TestableWildflyDriver();
+        setField(driver, "wildflyHome", tempDir.toString());
+        setField(driver, "managementPort", managementPort);
+        setField(driver, "deployPath", tempDir.toString());
+        setField(driver, "artifactName", "wnfe.war");
+        managementServer.createContext("/management", ex -> {
+            byte[] b = "\"running\"".getBytes();
+            ex.sendResponseHeaders(200, b.length);
+            ex.getResponseBody().write(b);
+            ex.close();
+        });
+        deployment("wnfe.war", "OK");
+        deployment("probuswebr2.war", "FAILED");
+        Files.writeString(tempDir.resolve("probuswebr2.war.failed"), "java.lang.ClassNotFoundException:\n javax.servlet.Filter");
+
+        assertThat(driver.detectState()).isEqualTo(RuntimeState.RUNNING);
+        var health = driver.healthCheckExtra(new InstalledExtra("probuswebr2", "1", null, "/x"));
+        assertThat(health.healthy()).isFalse();
+        assertThat(health.details()).contains("FAILED").contains("javax.servlet.Filter");
+    }
+
+    @Test
+    void healthCheckExtra_usaHostDoPrincipalEAceitaLogin() throws Exception {
+        setField(driver, "healthCheckUrl", "http://localhost:" + managementPort + "/probusweb/health");
+        deployment("app.war", "OK");
+        AtomicInteger code = new AtomicInteger();
+        managementServer.createContext("/app/status", ex -> { ex.sendResponseHeaders(code.get(), -1); ex.close(); });
+        var app = new InstalledExtra("app", "1", null, "/app/status");
+        for (int ok : new int[]{200, 302, 401, 403}) {
+            code.set(ok);
+            assertThat(driver.healthCheckExtra(app).healthy()).as("HTTP " + ok).isTrue();
+        }
+        for (int bad : new int[]{404, 500, 503}) {
+            code.set(bad);
+            assertThat(driver.healthCheckExtra(app).healthy()).as("HTTP " + bad).isFalse();
+        }
     }
 }

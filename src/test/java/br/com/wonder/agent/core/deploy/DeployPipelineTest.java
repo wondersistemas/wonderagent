@@ -1,5 +1,9 @@
 package br.com.wonder.agent.core.deploy;
 
+import static org.mockito.ArgumentMatchers.eq;
+import java.util.Optional;
+import java.util.List;
+import br.com.wonder.agent.model.deploy.ExtraDeploy;
 import br.com.wonder.agent.core.state.StateMachine;
 import br.com.wonder.agent.model.deploy.Artifact;
 import br.com.wonder.agent.model.deploy.DeployResult;
@@ -180,5 +184,115 @@ class DeployPipelineTest {
 
         assertThat(result.success()).isFalse();
         assertThat(result.failureReason()).contains("HTTP 503");
+    }
+
+    // ── Aplicações adicionais ────────────────────────────────────────────────
+
+    private static ExtraDeploy extra(String id, String version) {
+        return new ExtraDeploy(new Artifact(id, version, null, Path.of("/tmp/" + id + ".war")), "/" + id + "/ok");
+    }
+
+    private static DeployResult copied(String version) {
+        return DeployResult.success(version, Duration.ZERO, RuntimeState.STOPPED, RuntimeState.STOPPED);
+    }
+
+    private void runtimeRunning() {
+        lenient().when(stateMachine.detectAndRecover()).thenReturn(RuntimeState.RUNNING);
+        lenient().when(stateMachine.canDeploy(RuntimeState.RUNNING)).thenReturn(true);
+        lenient().when(driver.stop()).thenReturn(true);
+        lenient().when(driver.start()).thenReturn(true);
+        lenient().when(driver.stageExtra(any())).thenReturn(Optional.empty());
+        lenient().when(driver.deploy(artifact)).thenReturn(copied("2.5.0"));
+        lenient().when(driver.deployExtra(any())).thenAnswer(i ->
+                copied(((ExtraDeploy) i.getArgument(0)).artifact().version()));
+        lenient().when(driver.waitForDeploymentReady(any(), anyInt())).thenReturn(true);
+        lenient().when(driver.waitForExtraReady(any(), any(), anyInt())).thenReturn(true);
+        lenient().when(driver.healthCheckWithRetry()).thenReturn(HealthStatus.ok());
+        lenient().when(driver.healthCheckExtraWithRetry(any())).thenReturn(HealthStatus.ok());
+    }
+
+    @Test
+    void executeAll_principalEAdicionais_umUnicoRestart() {
+        runtimeRunning();
+
+        var r = pipeline.executeAll(artifact, List.of(extra("probuswebr2", "2.828.713"), extra("WMobileServer", "2.828.16.592")));
+
+        assertThat(r.success()).isTrue();
+        assertThat(r.main().artifactId()).isNull();
+        assertThat(r.extras()).extracting(DeployResult::artifactId).containsExactly("probuswebr2", "WMobileServer");
+        verify(driver, times(1)).stop();
+        verify(driver, times(1)).start();
+    }
+
+    @Test
+    void executeAll_soAdicional_reiniciaSemTocarNoPrincipal() {
+        runtimeRunning();
+        when(driver.getInstalledVersion()).thenReturn("2.5.0");
+
+        var r = pipeline.executeAll(null, List.of(extra("probuswebr2", "2.828.713")));
+
+        assertThat(r.main()).isNull();
+        assertThat(r.success()).isTrue();
+        verify(driver, never()).deploy(any());
+        verify(driver, times(1)).start();
+        verify(driver).healthCheckWithRetry(); // espera o wnfe voltar antes de reportar
+    }
+
+    @Test
+    void executeAll_adicionalNaoSobe_principalContinuaComSucesso() {
+        runtimeRunning();
+        when(driver.waitForExtraReady(eq("probuswebr2"), any(), anyInt())).thenReturn(false);
+        when(driver.healthCheckExtra(any())).thenReturn(HealthStatus.unhealthy("Deployment probuswebr2.war: FAILED"));
+
+        var r = pipeline.executeAll(artifact, List.of(extra("probuswebr2", "2.828.713"), extra("WMobileServer", "2.828.16.592")));
+
+        assertThat(r.main().success()).isTrue();
+        assertThat(r.success()).isFalse();
+        assertThat(r.extras().get(0).success()).isFalse();
+        assertThat(r.extras().get(0).failureReason()).contains("FAILED");
+        assertThat(r.extras().get(1).success()).isTrue();
+        verify(driver, never()).forceKill();
+    }
+
+    @Test
+    void executeAll_preparoDeTodasFalha_naoParaORuntime() {
+        when(driver.stageExtra(any())).thenReturn(Optional.of("disco cheio"));
+
+        var r = pipeline.executeAll(null, List.of(extra("probuswebr2", "2.828.713")));
+
+        assertThat(r.extras()).singleElement().satisfies(e -> {
+            assertThat(e.success()).isFalse();
+            assertThat(e.failureReason()).isEqualTo("disco cheio");
+        });
+        verify(driver, never()).stop();
+        verify(driver, never()).start();
+        verifyNoInteractions(stateMachine);
+    }
+
+    @Test
+    void executeAll_copiaDaAdicionalFalha_runtimeVoltaEPrincipalTemSucesso() {
+        runtimeRunning();
+        doReturn(DeployResult.failure("2.828.713", Duration.ZERO,
+                RuntimeState.STOPPED, RuntimeState.STOPPED, "AccessDenied")).when(driver).deployExtra(any());
+
+        var r = pipeline.executeAll(artifact, List.of(extra("probuswebr2", "2.828.713")));
+
+        assertThat(r.main().success()).isTrue();
+        assertThat(r.extras().get(0).artifactId()).isEqualTo("probuswebr2");
+        assertThat(r.extras().get(0).success()).isFalse();
+        verify(driver).start();
+        verify(driver, never()).waitForExtraReady(any(), any(), anyInt());
+    }
+
+    @Test
+    void executeAll_soPrincipalFalhaNoBoot_adicionalEhVerificada() {
+        runtimeRunning();
+        when(driver.start()).thenReturn(false);
+        when(driver.detectState()).thenReturn(RuntimeState.PARTIAL);
+
+        var r = pipeline.executeAll(artifact, List.of(extra("WMobileServer", "2.828.16.592")));
+
+        assertThat(r.main().success()).isFalse();
+        assertThat(r.extras().get(0).success()).isTrue();
     }
 }

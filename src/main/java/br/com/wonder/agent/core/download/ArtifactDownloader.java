@@ -1,5 +1,6 @@
 package br.com.wonder.agent.core.download;
 
+import br.com.wonder.agent.model.config.AdditionalArtifact;
 import br.com.wonder.agent.model.deploy.Artifact;
 import br.com.wonder.agent.model.util.FileChecksum;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -18,6 +19,12 @@ import java.util.function.Consumer;
 @Slf4j
 @ApplicationScoped
 public class ArtifactDownloader {
+
+    /**
+     * Subpasta das aplicações adicionais. Separada porque {@code wonderagent deploy} instala como WAR
+     * principal o {@code .war} mais recente da raiz do cache.
+     */
+    public static final String EXTRAS_DIR = "extras";
 
     @ConfigProperty(name = "download.temp-dir")
     String tempDir;
@@ -47,6 +54,35 @@ public class ArtifactDownloader {
 
     public Artifact download(Artifact artifact, Consumer<String> progress,
                              Optional<Path> installedWarHint) throws DownloadException {
+        return download(artifact, Path.of(tempDir), null, progress, installedWarHint);
+    }
+
+    /** Baixa o WAR de uma aplicação adicional para {@code {temp-dir}/extras/} e descarta as versões anteriores dela. */
+    public Artifact downloadExtra(AdditionalArtifact extra, Consumer<String> progress,
+                                  Optional<Path> installedWarHint) throws DownloadException {
+        Path dir = Path.of(tempDir, EXTRAS_DIR);
+        Artifact result = download(new Artifact(extra.artifactId(), extra.version(), extra.warUrl(), null),
+                dir, extra.warFileName(), progress, installedWarHint);
+        pruneOldExtras(dir, extra);
+        return result;
+    }
+
+    private void pruneOldExtras(Path dir, AdditionalArtifact current) {
+        // "<id>-<dígito>": não alcança outra aplicação cujo id comece igual (ex: app e app-admin)
+        var old = java.util.regex.Pattern.compile(java.util.regex.Pattern.quote(current.artifactId()) + "-\\d.*\\.war.*");
+        try (var files = Files.list(dir)) {
+            for (Path f : files.toList()) {
+                String name = f.getFileName().toString();
+                if (old.matcher(name).matches() && !name.startsWith(current.warFileName())) Files.deleteIfExists(f);
+            }
+        } catch (IOException e) {
+            log.debug("Não foi possível limpar versões antigas de {}: {}", current.artifactId(), e.getMessage());
+        }
+    }
+
+    /** @param fileName nome do arquivo local; null = o da URL */
+    private Artifact download(Artifact artifact, Path outDir, String fileName, Consumer<String> progress,
+                              Optional<Path> installedWarHint) throws DownloadException {
         if (artifact.warUrl() == null || artifact.warUrl().isBlank()) {
             throw new DownloadException(
                 "warUrl vazio no desired-state (artifactId=" + artifact.artifactId() + ", versão=" + artifact.version()
@@ -57,7 +93,6 @@ public class ArtifactDownloader {
         log.info("Baixando artefato: {} via zsync — {}", artifact.coordinates(), zsyncUrl);
         progress.accept("  URL: " + zsyncUrl);
 
-        Path outDir = Path.of(tempDir);
         try {
             Files.createDirectories(outDir);
         } catch (IOException e) {
@@ -65,7 +100,7 @@ public class ArtifactDownloader {
         }
 
         String host = URI.create(artifact.warUrl()).getHost();
-        Path outputFile = outDir.resolve(filename(artifact.warUrl()));
+        Path outputFile = outDir.resolve(fileName != null ? fileName : filename(artifact.warUrl()));
 
         logZsyncHeaders(zsyncUrl, host);
 

@@ -12,8 +12,20 @@ public record DeployResult(
     Instant deployedAt,
     RuntimeState stateBefore,
     RuntimeState stateAfter,
-    String failureReason     // null se sucesso
+    String failureReason,    // null se sucesso
+    String artifactId        // null = WAR principal; preenchido = aplicação adicional
 ) {
+    /** Construtor de compatibilidade: resultado do WAR principal. */
+    public DeployResult(boolean success, String version, long durationSeconds, Instant deployedAt,
+                        RuntimeState stateBefore, RuntimeState stateAfter, String failureReason) {
+        this(success, version, durationSeconds, deployedAt, stateBefore, stateAfter, failureReason, null);
+    }
+
+    public DeployResult forArtifact(String id) {
+        return new DeployResult(success, version, durationSeconds, deployedAt, stateBefore, stateAfter,
+                failureReason, id);
+    }
+
     public static DeployResult success(String version, Duration duration,
                                        RuntimeState before, RuntimeState after) {
         return new DeployResult(true, version, duration.toSeconds(), Instant.now(), before, after, null);

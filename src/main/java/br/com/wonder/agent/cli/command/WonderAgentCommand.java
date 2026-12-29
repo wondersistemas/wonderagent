@@ -172,6 +172,11 @@ public class WonderAgentCommand implements Runnable {
             System.out.printf("Estado:  %s%n", state);
             System.out.printf("Versão:  %s%n", version != null ? version : "(desconhecida)");
             System.out.printf("Saúde:   %s%n", driver.healthCheck().healthy() ? "OK" : "FALHOU");
+            for (var extra : driver.getInstalledExtras()) {
+                var health = driver.healthCheckExtra(extra);
+                System.out.printf("%s:  %s — %s%n", extra.artifactId(), extra.version(),
+                        health.healthy() ? "OK" : "FALHOU (" + health.details() + ")");
+            }
         }
     }
 
@@ -1350,6 +1355,10 @@ public class WonderAgentCommand implements Runnable {
                     defaultValue = "windows-x64")
             String jdkPlatform;
 
+            @Option(names = "--extra", description = "Aplicação adicional a incluir: <artifactId>[:<versão>] "
+                    + "(ex: probuswebr2, WMobileServer:2.828.16.592). Sem versão, usa a última do mesmo banco do WAR. Repetível")
+            java.util.List<String> extras = new java.util.ArrayList<>();
+
             @Option(names = "--client-id", description = "Instalação de destino (só informativo — o importador avisa se divergir)")
             String clientId;
 
@@ -1363,7 +1372,7 @@ public class WonderAgentCommand implements Runnable {
             public Integer call() {
                 try {
                     Path result = creator.create(new BundleCreator.CreateRequest(artifactId, warVersion, dbVersion,
-                            wildflyVersion, jdkVersion, jdkPlatform, clientId, name, out), System.out::println);
+                            wildflyVersion, jdkVersion, jdkPlatform, clientId, name, out, extras), System.out::println);
                     System.out.println("Copie " + result.toAbsolutePath() + " para o servidor e importe pelo painel local "
                             + "ou com: wonderagent bundle import <arquivo> --apply");
                     return ExitCode.OK;

@@ -1,5 +1,9 @@
 package br.com.wonder.agent.core.poll;
 
+import br.com.wonder.agent.model.deploy.InstalledExtra;
+import br.com.wonder.agent.model.deploy.ExtraDeploy;
+import br.com.wonder.agent.model.config.ArtifactStatus;
+import br.com.wonder.agent.model.config.AdditionalArtifact;
 import br.com.wonder.agent.central.CentralClient;
 import br.com.wonder.agent.core.db.DatabaseVersionReader;
 import br.com.wonder.agent.core.deploy.DeployPipeline;
@@ -629,5 +633,141 @@ class AgentOrchestratorTest {
         var field = target.getClass().getDeclaredField(fieldName);
         field.setAccessible(true);
         field.set(target, value);
+    }
+
+    // ── Aplicações adicionais ────────────────────────────────────────────────
+
+    private static final String R2_URL = "http://repo.test/probuswebr2/2.828.713/probuswebr2-2.828.713.war";
+
+    private DesiredState desiredWithExtras(AdditionalArtifact... extras) {
+        return new DesiredState("wnfe", "2.5.0", desiredState.warUrl(), "wildfly", null, null, null, null, null, null,
+                java.util.List.of(extras));
+    }
+
+    private static AdditionalArtifact r2() {
+        return new AdditionalArtifact("probuswebr2", "2.828.713", R2_URL, "/probuswebr2/sessions/login");
+    }
+
+    /** wnfe já na versão desejada, runtime no ar. */
+    private void mainUpToDate(DesiredState desired) {
+        when(centralClient.fetchDesiredState("cliente-abc")).thenReturn(java.util.Optional.of(desired));
+        lenient().when(driver.getInstalledVersion()).thenReturn("2.5.0");
+        lenient().when(driver.detectState()).thenReturn(RuntimeState.RUNNING);
+        lenient().when(driver.healthCheck()).thenReturn(HealthStatus.ok());
+        lenient().when(zsyncChecksumReader.readSha1(any())).thenReturn(java.util.Optional.empty());
+    }
+
+    private void downloadExtraOk() throws Exception {
+        when(artifactDownloader.downloadExtra(any(), any(), any())).thenAnswer(i -> {
+            AdditionalArtifact e = i.getArgument(0);
+            return new Artifact(e.artifactId(), e.version(), e.warUrl(), Path.of("/tmp/" + e.warFileName()));
+        });
+    }
+
+    private static DeployResult extraOk() {
+        return DeployResult.success("2.828.713", Duration.ofSeconds(3), RuntimeState.RUNNING, RuntimeState.RUNNING)
+                .forArtifact("probuswebr2");
+    }
+
+    private AgentStatusReport reportedStatus() {
+        ArgumentCaptor<AgentStatusReport> c = ArgumentCaptor.forClass(AgentStatusReport.class);
+        verify(centralClient).reportStatus(eq("cliente-abc"), c.capture());
+        return c.getValue();
+    }
+
+    @Test
+    void extra_soEleMudou_deployaSemOPrincipalEReportaResultado() throws Exception {
+        mainUpToDate(desiredWithExtras(r2()));
+        setField(orchestrator, "requireDb", false);
+        downloadExtraOk();
+        when(deployPipeline.executeAll(any(), any())).thenReturn(
+                new DeployPipeline.PipelineResult(null, java.util.List.of(extraOk())));
+
+        assertThat(orchestrator.pollNowWithOutcome(m -> {})).isEqualTo(AgentOrchestrator.PollOutcome.SUCCESS);
+
+        ArgumentCaptor<java.util.List<ExtraDeploy>> extras = ArgumentCaptor.captor();
+        verify(deployPipeline).executeAll(org.mockito.ArgumentMatchers.isNull(), extras.capture());
+        assertThat(extras.getValue()).singleElement().satisfies(e -> {
+            assertThat(e.artifact().artifactId()).isEqualTo("probuswebr2");
+            assertThat(e.healthPath()).isEqualTo("/probuswebr2/sessions/login");
+        });
+        ArgumentCaptor<DeployResult> sent = ArgumentCaptor.forClass(DeployResult.class);
+        verify(centralClient).reportDeployResult(eq("cliente-abc"), sent.capture());
+        assertThat(sent.getValue().artifactId()).isEqualTo("probuswebr2");
+        assertThat(reportedStatus().lastDeployResult()).isNull(); // não se confunde com deploy do principal
+    }
+
+    @Test
+    void extra_naVersaoEChecksumDesejados_naoReinicia() throws Exception {
+        mainUpToDate(desiredWithExtras(r2()));
+        when(driver.getInstalledExtras()).thenReturn(java.util.List.of(
+                new InstalledExtra("probuswebr2", "2.828.713", "abc", "/x")));
+        when(zsyncChecksumReader.readSha1(R2_URL.replace(".war", ".zsync"))).thenReturn(java.util.Optional.of("abc"));
+        when(driver.healthCheckExtra(any())).thenReturn(HealthStatus.unhealthy("HTTP 500"));
+
+        assertThat(orchestrator.pollNowWithOutcome(m -> {})).isEqualTo(AgentOrchestrator.PollOutcome.SUCCESS);
+
+        verifyNoInteractions(deployPipeline);
+        assertThat(reportedStatus().artifacts()).containsExactly(
+                new ArtifactStatus("probuswebr2", "2.828.713", false, "HTTP 500"));
+    }
+
+    @Test
+    void extra_downloadFalha_principalEhDeployadoNormalmente() throws Exception {
+        mainUpToDate(desiredWithExtras(r2()));
+        when(driver.getInstalledVersion()).thenReturn("2.4.0");
+        setField(orchestrator, "requireDb", false);
+        when(artifactDownloader.download(any(), any(), any())).thenAnswer(i -> i.getArgument(0));
+        when(artifactDownloader.downloadExtra(any(), any(), any()))
+                .thenThrow(new ArtifactDownloader.DownloadException("404 no Reposilite", null));
+        when(deployPipeline.execute(any())).thenReturn(
+                DeployResult.success("2.5.0", Duration.ofSeconds(1), RuntimeState.RUNNING, RuntimeState.RUNNING));
+
+        // O ciclo é reportado como falho, mas o wnfe foi instalado
+        assertThat(orchestrator.pollNowWithOutcome(m -> {})).isEqualTo(AgentOrchestrator.PollOutcome.FAILURE);
+
+        verify(deployPipeline).execute(any());
+        AgentStatusReport status = reportedStatus();
+        assertThat(status.lastDeployResult()).isEqualTo("SUCCESS");
+        assertThat(status.artifacts()).containsExactly(
+                new ArtifactStatus("probuswebr2", null, false, "404 no Reposilite"));
+    }
+
+    @Test
+    void extra_definicaoMaliciosa_ignoradaSemDownload() throws Exception {
+        mainUpToDate(desiredWithExtras(
+                new AdditionalArtifact("../../bin/x", "1", R2_URL, null),
+                new AdditionalArtifact("app", "../1", R2_URL, null),
+                new AdditionalArtifact("app", "1", R2_URL, "//evil.test/")));
+
+        assertThat(orchestrator.pollNowWithOutcome(m -> {})).isEqualTo(AgentOrchestrator.PollOutcome.FAILURE);
+
+        verify(artifactDownloader, never()).downloadExtra(any(), any(), any());
+        verifyNoInteractions(deployPipeline);
+    }
+
+    @Test
+    void extra_semBanco_ficaRetida() throws Exception {
+        mainUpToDate(desiredWithExtras(r2()));
+        setField(orchestrator, "requireDb", true);
+        downloadExtraOk();
+
+        assertThat(orchestrator.pollNowWithOutcome(m -> {})).isEqualTo(AgentOrchestrator.PollOutcome.SUCCESS);
+
+        verifyNoInteractions(deployPipeline);
+        assertThat(reportedStatus().pendingReason()).isEqualTo(AgentOrchestrator.PENDING_DB);
+    }
+
+    @Test
+    void extra_desligadaNoCentral_continuaInstaladaEReportada() {
+        mainUpToDate(desiredState); // desired-state de central antigo ou app desligada: sem additionalArtifacts
+        when(driver.getInstalledExtras()).thenReturn(java.util.List.of(
+                new InstalledExtra("probuswebr2", "2.828.713", "abc", "/x")));
+        when(driver.healthCheckExtra(any())).thenReturn(HealthStatus.ok());
+
+        assertThat(orchestrator.pollNowWithOutcome(m -> {})).isEqualTo(AgentOrchestrator.PollOutcome.SUCCESS);
+
+        verifyNoInteractions(deployPipeline);
+        assertThat(reportedStatus().artifacts()).extracting(ArtifactStatus::artifactId).containsExactly("probuswebr2");
     }
 }

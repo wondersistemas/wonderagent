@@ -24,6 +24,24 @@
     "allDeclaredMethods": true
   },
   {
+    "name": "br.com.wonder.agent.model.config.AdditionalArtifact",
+    "allDeclaredConstructors": true,
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true
+  },
+  {
+    "name": "br.com.wonder.agent.model.config.ArtifactStatus",
+    "allDeclaredConstructors": true,
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true
+  },
+  {
+    "name": "br.com.wonder.agent.model.deploy.InstalledExtra",
+    "allDeclaredConstructors": true,
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true
+  },
+  {
     "name": "br.com.wonder.agent.model.config.ServerInfo",
     "allDeclaredConstructors": true,
     "allDeclaredFields": true,

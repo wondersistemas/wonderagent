@@ -199,4 +199,29 @@ class ArtifactDownloaderTest {
         field.setAccessible(true);
         field.set(target, value);
     }
+
+    @Test
+    void downloadExtra_ficaForaDaRaizDoCacheERemoveVersoesAnteriores() throws Exception {
+        // 'wonderagent deploy' instala como principal o .war mais recente da raiz do temp-dir
+        Path extras = Files.createDirectories(tempDir.resolve(ArtifactDownloader.EXTRAS_DIR));
+        Path old = extras.resolve("app-2.828.1.war");
+        writeAligned(old, "velho");
+        Files.writeString(extras.resolve("app-2.828.1.war.sha1"), "x");
+        writeAligned(extras.resolve("app-admin-2.828.1.war"), "outra aplicação");
+        Path target = extras.resolve("app-2.828.2.war");
+        Path installed = Files.createDirectories(tempDir.resolve("deployments")).resolve("app.war");
+        writeAligned(installed, "instalado"); // base do delta
+        when(zsync.zsync(any(), any(), any())).thenAnswer(i -> { writeAligned(target, "novo"); return target; });
+
+        Artifact a = downloader.downloadExtra(new br.com.wonder.agent.model.config.AdditionalArtifact("app", "2.828.2",
+                "http://repo.test/app/2.828.2/app-2.828.2.war", null), m -> {}, java.util.Optional.of(installed));
+
+        assertThat(a.localFile()).isEqualTo(target);
+        assertThat(old).doesNotExist();
+        assertThat(extras.resolve("app-2.828.1.war.sha1")).doesNotExist();
+        assertThat(extras.resolve("app-admin-2.828.1.war")).exists();
+        try (var root = Files.list(tempDir)) {
+            assertThat(root.filter(p -> p.toString().endsWith(".war")).toList()).isEmpty();
+        }
+    }
 }

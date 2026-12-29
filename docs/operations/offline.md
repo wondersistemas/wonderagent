@@ -68,7 +68,8 @@ no agente, se quiser que pacotes e relatórios fiquem associados a ela.
 ### Gerar o pacote
 
 - **Dashboard do central** → detalhe da instalação → **"Baixar pacote offline"**: monta o ZIP
-  a partir do estado desejado (WAR resolvido pela versão do banco, WildFly, JDK) direto do
+  a partir do estado desejado (WAR resolvido pela versão do banco, aplicações adicionais habilitadas,
+  WildFly, JDK) direto do
   Reposilite. Escolha a plataforma do JDK (Windows x64 padrão).
 - **CLI** numa máquina com acesso ao Reposilite:
   ```
@@ -76,6 +77,7 @@ no agente, se quiser que pacotes e relatórios fiquem associados a ela.
   ```
 
 Formato do pacote: ver [api/central-api.md](../api/central-api.md#pacote-offline-wonder-bundle-zip).
+Aplicações adicionais entram com `--extra <artifactId>[:<versão>]` — ver [additional-apps.md](additional-apps.md).
 Qualquer componente é opcional — para só atualizar o WAR, gere com apenas `--war-version`/`--db-version`.
 O `wonderagent.exe` não vai no pacote: para atualizar o agente, leve o novo instalador.
 
