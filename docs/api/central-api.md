@@ -85,8 +85,10 @@ Retorna o estado desejado para esta instalação.
 | `agentSha256` | string\|null | Checksum SHA-256 (64 hex) do novo `wonderagent.exe` (**obrigatório** quando `agentVersion`/`agentUrl` são enviados) |
 | `deployConfig` | object | Parâmetros de deploy e health check |
 
-**Resposta 204 (sem corpo):** instalação cadastrada, mas ainda sem versão definida no central
-(caso normal logo após o cadastro automático). O agente reporta o status e não faz nada no ciclo.
+**Resposta 204 (sem corpo):** instalação cadastrada, mas sem desired-state completo no central
+(`artifactId`, `version` ou `warUrl` vazios — caso normal logo após o cadastro automático). O agente
+reporta o status e não faz nada no ciclo. Ao salvar uma versão manual sem WAR URL, o central compõe
+a URL padrão do Reposilite a partir de `artifactId` + versão.
 
 Se a instalação tiver `desiredDbVersion` ou "seguir a versão do banco" ligado, o central resolve
 o último patch `2.<dbVersion>.x` no Reposilite a cada consulta.

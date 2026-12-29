@@ -49,7 +49,8 @@ public class ArtifactDownloader {
                              Optional<Path> installedWarHint) throws DownloadException {
         if (artifact.warUrl() == null || artifact.warUrl().isBlank()) {
             throw new DownloadException(
-                "warUrl vazio no desired-state — verifique a configuração do servidor central para clientId=" + artifact.artifactId(), null);
+                "warUrl vazio no desired-state (artifactId=" + artifact.artifactId() + ", versão=" + artifact.version()
+                + ") — verifique o desired state desta instalação no servidor central", null);
         }
 
         String zsyncUrl = artifact.warUrl().replaceAll("\\.war$", ".zsync");
