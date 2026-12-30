@@ -13,15 +13,19 @@ Cada uma é opcional por instalação e vem **desabilitada**.
 > **O WAR atual do R2 é entregue, mas não funciona no WildFly 36.** O deploy termina como `FALHA` e o
 > wnfe continua no ar. Falta, fora do escopo do agente:
 
-- **`javax.servlet` → `jakarta.servlet`**: o WAR traz jruby-rack 1.1.21 e `web.xml` Servlet 2.3. O
-  `bin/jakartafy` do probus-mobile-server faz essa conversão para o WMobileServer e serve de base.
 - **Flag da JVM**: o JRuby 1.7.27 precisa de `--add-opens=java.base/java.util.zip=ALL-UNNAMED` para
   carregar `zlib` em Java 17+. O WildFly provisionado ainda não a define.
 - **Banco**: sem o `wnfe-ds.xml` do JBoss 5, o `config/database.yml` da master **conecta no banco DESENV**
   (`192.168.0.74`) em vez do datasource do cliente. Precisa usar `java:/WonderDesenvNoTx`.
-- **Links para o wnfe**: a master aponta para rotas `.seam`, que o wnfe do WildFly não atende. A branch
-  `wildfly` do probusweb (2020) tem versões iniciais do JNDI, das rotas `.xhtml` e do
-  `jboss-deployment-structure.xml`.
+- **Endereço do wnfe**: `lib/services/configs.rb` descobre IP e porta por uma classe do JBoss 5
+  (`org.jboss.mx.util.MBeanServerLocator`). A variável `W_HOST_APP_SERVER` evita essa consulta. A branch
+  `wildfly` do probusweb (2020) tem versões iniciais desse ajuste e do JNDI; as rotas `.xhtml` dela não servem
+  mais, porque o wnfe do WildFly não registra o Faces Servlet.
+- **Páginas em iframe**: a conversão troca os links, mas falta testar no wnfe real o reaproveitamento da sessão
+  e a aparência do layout React dentro do iframe.
+
+A conversão `javax.servlet` → `jakarta.servlet` e a troca dos links `.seam` pelas rotas React são feitas pelo
+`wonder-reposilite/scripts/jakartafy.sh`. O WAR convertido do R2 ainda não foi iniciado num WildFly.
 
 O WMobileServer (WAR convertido pelo `jakartafy`) carrega no WildFly 36 com GraalVM 25 e usa
 `java:/WonderDesenvNoTx`. Falta validá-lo com um banco real.
@@ -31,10 +35,14 @@ O WMobileServer (WAR convertido pelo `jakartafy`) carrega no WildFly 36 com Graa
 Um WAR por versão de banco, com `wonder-reposilite/scripts/publish-war.sh`. Os projetos têm atalhos:
 
 ```bash
+export WONDER_REPOSILITE_HOME=~/Projetos/wonder-reposilite   # se não estiver em ../wonder-reposilite
+
 # probusweb — build = total de commits
+$WONDER_REPOSILITE_HOME/scripts/jakartafy.sh probuswebr2.war
 script/publica_reposilite.sh 822,823
 
 # probus-mobile-server — build = major.minor de config/versions.yml
+bin/jakartafy
 bin/publish-reposilite 827,828
 ```
 
