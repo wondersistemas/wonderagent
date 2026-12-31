@@ -175,7 +175,8 @@ public class WonderAgentCommand implements Runnable {
             for (var extra : driver.getInstalledExtras()) {
                 var health = driver.healthCheckExtra(extra);
                 System.out.printf("%s:  %s — %s%n", extra.artifactId(), extra.version(),
-                        health.healthy() ? "OK" : "FALHOU (" + health.details() + ")");
+                        health.healthy() ? "OK"
+                                : health.pending() ? health.details() : "FALHOU (" + health.details() + ")");
             }
         }
     }

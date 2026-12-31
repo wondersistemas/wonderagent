@@ -920,6 +920,12 @@ public class WildflyDriver implements RuntimeDriver {
     public HealthStatus healthCheckExtra(InstalledExtra extra) {
         String war = warName(extra.artifactId());
         String status = queryDeploymentStatus(war).status();
+        if (status == null) {
+            // Com o WildFly parado ou em boot o deployment também "não existe": diz o motivo real
+            // (o painel consulta durante stop/start e mostrava "não encontrado" para todas as adicionais)
+            String serverDown = describeServerNotRunning();
+            if (serverDown != null) return HealthStatus.pending(serverDown);
+        }
         if (!"OK".equals(status)) {
             return HealthStatus.unhealthy("Deployment " + war + ": "
                     + (status != null ? status : "não encontrado no WildFly") + readFailedMarker(war));
@@ -962,6 +968,20 @@ public class WildflyDriver implements RuntimeDriver {
             }
         }
         return last;
+    }
+
+    /** Descrição de WildFly fora do ar ou ainda subindo; {@code null} quando o servidor está {@code running}. */
+    private String describeServerNotRunning() {
+        try {
+            String serverState = queryManagementApi("server-state");
+            if ("running".equals(serverState)) return null;
+            return "aguardando WildFly (" + (serverState.isBlank() ? "estado desconhecido" : serverState) + ")";
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return "Health check interrompido";
+        } catch (Exception e) {
+            return "aguardando WildFly (parado ou iniciando)";
+        }
     }
 
     /** Início do {@code <war>.failed} gravado pelo scanner, para a causa chegar ao painel e ao central. */

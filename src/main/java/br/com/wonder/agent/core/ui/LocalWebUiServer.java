@@ -422,6 +422,7 @@ public class LocalWebUiServer {
             item.put("artifactId", extra.artifactId());
             item.put("version", extra.version());
             item.put("healthy", h.healthy());
+            item.put("pending", h.pending());
             item.put("details", h.details());
             return item;
         }).toList());
@@ -1248,8 +1249,9 @@ public class LocalWebUiServer {
                   document.getElementById('extrasCard').classList.toggle('hidden', extras.length === 0);
                   document.getElementById('extrasList').replaceChildren(...extras.map(x => {
                     const el = document.createElement('div');
-                    el.textContent = `${x.artifactId} ${x.version} — ` + (x.healthy ? 'OK' : ('FALHA: ' + (x.details || 'sem detalhes')));
-                    if (!x.healthy) el.style.color = '#fca5a5';
+                    el.textContent = `${x.artifactId} ${x.version} — ` + (x.healthy ? 'OK'
+                        : x.pending ? (x.details || 'aguardando WildFly') : ('FALHA: ' + (x.details || 'sem detalhes')));
+                    if (!x.healthy) el.style.color = x.pending ? '#94a3b8' : '#fca5a5';
                     return el;
                   }));
                   document.getElementById('dbVersion').textContent = d.dbVersion || '(não configurado)';

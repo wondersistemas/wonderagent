@@ -373,6 +373,44 @@ class WildflyDriverDeployTest {
     }
 
     @Test
+    void healthCheckExtra_wildflyForaDoAr_naoDizQueODeploymentSumiu() throws Exception {
+        var app = new InstalledExtra("probuswebr2", "1", null, null);
+
+        // Management API sem resposta (WildFly parado)
+        managementServer.stop(0);
+        assertThat(driver.healthCheckExtra(app)).satisfies(h -> {
+            assertThat(h.pending()).isTrue();
+            assertThat(h.details()).contains("aguardando WildFly").doesNotContain("não encontrado");
+        });
+
+        // Respondendo, mas ainda em boot
+        managementServer = HttpServer.create(new InetSocketAddress("localhost", managementPort), 0);
+        String[] serverState = {"starting"};
+        managementServer.createContext("/management", ex -> {
+            byte[] b = ("\"" + serverState[0] + "\"").getBytes();
+            ex.sendResponseHeaders(200, b.length);
+            ex.getResponseBody().write(b);
+            ex.close();
+        });
+        managementServer.createContext("/management/deployment/probuswebr2.war", ex -> {
+            ex.sendResponseHeaders(404, -1);
+            ex.close();
+        });
+        managementServer.start();
+        assertThat(driver.healthCheckExtra(app)).satisfies(h -> {
+            assertThat(h.pending()).isTrue();
+            assertThat(h.details()).isEqualTo("aguardando WildFly (starting)");
+        });
+
+        // No ar e sem o deployment: aí sim "não encontrado"
+        serverState[0] = "running";
+        assertThat(driver.healthCheckExtra(app)).satisfies(h -> {
+            assertThat(h.pending()).isFalse();
+            assertThat(h.details()).contains("não encontrado no WildFly");
+        });
+    }
+
+    @Test
     void healthCheckExtra_usaHostDoPrincipalEAceitaLogin() throws Exception {
         setField(driver, "healthCheckUrl", "http://localhost:" + managementPort + "/probusweb/health");
         deployment("app.war", "OK");
