@@ -85,7 +85,7 @@ O `wonderagent.exe` não vai no pacote: para atualizar o agente, leve o novo ins
 
 Copie o ZIP para o servidor e:
 
-- **Painel local** → card "Pacote Offline" → selecionar arquivo → *Importar* (aplica em seguida); ou
+- **Painel local** → Ações Rápidas → botão *Pacote Offline* (abre um modal) → selecionar arquivo → *Importar Pacote* (aplica em seguida); ou
 - **CLI**:
   ```
   > wonderagent.exe bundle import D:\wonder-bundle-cliente-x-2.45.9-2026-12-28.zip --apply
@@ -109,7 +109,7 @@ O agente offline guarda o último status e os últimos 200 resultados de deploy 
 > wonderagent.exe report export -o D:\relatorio.json
 ```
 
-(ou painel local → "Exportar relatório"). No dashboard do central → detalhe da instalação →
+(ou painel local → Ações Rápidas → *Pacote Offline* → "Exportar Relatório"). No dashboard do central → detalhe da instalação →
 **"Importar relatório"**. O central rejeita relatório de outra instalação e não duplica o
 histórico ao reimportar.
 

@@ -119,6 +119,8 @@ STATE: 4 RUNNING
 
 Abra `http://127.0.0.1:9898` no navegador local do servidor (autenticando com o token gravado em `C:\ProgramData\WonderAgent\.ui-token`, ou executando `wonderagent.exe ui --open` como Administrador) para acompanhar status, logs e ações rápidas.
 
+Os painéis (Ações Rápidas, Banco de Dados, Logs, Configuração Ativa) são colapsíveis pelo cabeçalho; o de Banco de Dados já abre colapsado quando o banco está configurado e respondendo. O pacote offline é importado pelo botão *Pacote Offline* das Ações Rápidas, que abre um modal.
+
 ### 7. Confirmar no servidor central
 
 O agente deve aparecer no dashboard central com status e versão instalada

@@ -1063,6 +1063,12 @@ public class LocalWebUiServer {
                 .kv dt { color:var(--muted); }
                 .kv dd { margin:0; word-break:break-all; }
                 .hidden { display:none !important; }
+                .collapsible > .card-head { cursor:pointer; user-select:none; }
+                .collapsible > .card-head > .label:first-child::before { content:'▾'; display:inline-block; width:14px; text-align:center; margin-right:2px; transition:transform .15s; }
+                .collapsible.collapsed > .card-head > .label:first-child::before { transform:rotate(-90deg); }
+                .collapsible.collapsed > :not(.card-head) { display:none !important; }
+                .modal-backdrop { position:fixed; inset:0; background:rgba(2,6,23,.75); display:flex; align-items:center; justify-content:center; padding:16px; z-index:10; }
+                .modal { width:100%; max-width:560px; box-shadow:0 20px 50px rgba(0,0,0,.5); }
                 select { background:#020617; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:6px 10px; font-size:12px; }
               </style>
             </head>
@@ -1103,8 +1109,8 @@ public class LocalWebUiServer {
                     <div class="card"><div class="label">Versão Agente</div><div class="val" id="agentVersion">-</div><div class="sub" id="pollInterval">-</div></div>
                   </div>
 
-                  <div class="card">
-                    <div class="row">
+                  <div class="card collapsible">
+                    <div class="row card-head">
                       <div class="label">Ações Rápidas</div>
                       <div class="sub" id="busyLabel">Pronto</div>
                     </div>
@@ -1113,27 +1119,14 @@ public class LocalWebUiServer {
                       <button class="sec" onclick="runAction('/api/actions/provision')" id="btnProv">Provisionar WildFly</button>
                       <button class="sec" onclick="runAction('/api/actions/start')" id="btnStart">Iniciar WildFly</button>
                       <button class="danger" onclick="runAction('/api/actions/stop')" id="btnStop">Parar WildFly</button>
+                      <button class="sec" onclick="openOfflineModal()" id="btnOffline">Pacote Offline</button>
                       <button class="sec" onclick="refreshAll()">Atualizar Painel</button>
                     </div>
                     <pre id="activityBox">Nenhuma ação executada nesta sessão.</pre>
                   </div>
 
-                  <div class="card" id="offlineCard">
-                    <div class="row">
-                      <div class="label">Pacote Offline</div>
-                      <div class="sub" id="offlineInfo">-</div>
-                    </div>
-                    <div class="sub" style="margin-top:6px;">Para servidores sem acesso à rede da Wonder: importe o pacote (WAR + WildFly + JDK) gerado no servidor central ou por <code>wonderagent bundle create</code>. No modo offline o pacote é aplicado em seguida.</div>
-                    <div class="actions" style="margin-top:12px;">
-                      <input type="file" id="bundleFile" accept=".zip" />
-                      <button onclick="uploadBundle()" id="btnBundle">Importar Pacote</button>
-                      <button class="sec" onclick="exportReport()">Exportar Relatório</button>
-                      <span class="sub" id="bundleResult"></span>
-                    </div>
-                  </div>
-
-                  <div class="card" id="dbCard">
-                    <div class="row">
+                  <div class="card collapsible" id="dbCard">
+                    <div class="row card-head">
                       <div class="label">Banco de Dados (Oracle)</div>
                       <div class="sub" id="dbStatusLabel">-</div>
                     </div>
@@ -1152,8 +1145,8 @@ public class LocalWebUiServer {
                     </div>
                   </div>
 
-                  <div class="card">
-                    <div class="row">
+                  <div class="card collapsible">
+                    <div class="row card-head">
                       <div class="label">Logs (<span id="logPath">-</span>)</div>
                       <div class="row">
                         <select id="logSource" onchange="loadLogs()">
@@ -1175,8 +1168,8 @@ public class LocalWebUiServer {
                     <pre id="logBox">Carregando logs...</pre>
                   </div>
 
-                  <div class="card">
-                    <div class="label">Configuração Ativa (somente leitura)</div>
+                  <div class="card collapsible">
+                    <div class="row card-head"><div class="label">Configuração Ativa (somente leitura)</div></div>
                     <dl class="kv">
                       <dt>Client ID</dt><dd id="cfgClient">-</dd>
                       <dt>Cadastro no Central</dt><dd id="cfgEnroll">-</dd>
@@ -1188,6 +1181,24 @@ public class LocalWebUiServer {
                   </div>
                 </div>
               </main>
+              <div class="modal-backdrop hidden" id="offlineModal" onclick="if(event.target===this)closeOfflineModal()">
+                <div class="card modal" role="dialog" aria-modal="true" aria-labelledby="offlineModalTitle">
+                  <div class="row">
+                    <div class="label" id="offlineModalTitle">Pacote Offline</div>
+                    <button class="sec" onclick="closeOfflineModal()" style="padding:4px 10px;font-size:12px;" aria-label="Fechar">✕</button>
+                  </div>
+                  <div class="sub" id="offlineInfo" style="margin-top:6px;">-</div>
+                  <div class="sub" style="margin-top:6px;">Para servidores sem acesso à rede da Wonder: importe o pacote (WAR + WildFly + JDK) gerado no servidor central ou por <code>wonderagent bundle create</code>. No modo offline o pacote é aplicado em seguida.</div>
+                  <div class="actions" style="margin-top:12px;">
+                    <input type="file" id="bundleFile" accept=".zip" />
+                  </div>
+                  <div class="actions" style="margin-top:12px;">
+                    <button onclick="uploadBundle()" id="btnBundle">Importar Pacote</button>
+                    <button class="sec" onclick="exportReport()">Exportar Relatório</button>
+                  </div>
+                  <div class="sub" id="bundleResult" style="margin-top:8px;"></div>
+                </div>
+              </div>
               <script>
                 const STORAGE_KEY = 'wonderagent_ui_token';
                 (function bootstrapHashToken() {
@@ -1233,6 +1244,14 @@ public class LocalWebUiServer {
                   showDashboard();
                   return r;
                 }
+                // Painéis colapsíveis: clique no cabeçalho (fora de botões/campos) alterna o conteúdo
+                document.querySelectorAll('.collapsible > .card-head').forEach(head => {
+                  head.addEventListener('click', e => {
+                    if (e.target.closest('button,select,input,label,a')) return;
+                    head.parentElement.classList.toggle('collapsed');
+                    head.parentElement.dataset.userToggled = '1';
+                  });
+                });
                 function setBadge(el, text, cls) { el.textContent = text; el.className = 'badge ' + cls; }
                 function setButtonsDisabled(disabled) {
                   ['btnPoll','btnProv','btnStart','btnStop'].forEach(id => document.getElementById(id).disabled = disabled);
@@ -1273,6 +1292,12 @@ public class LocalWebUiServer {
                       : (d.enrollmentPending ? 'Pendente — será feito no próximo ciclo com acesso ao servidor central' : 'Não cadastrado (configure client-id/token)');
                   document.getElementById('cfgMode').textContent = d.agentMode === 'offline' ? 'Offline (pacotes importados manualmente)' : 'Online';
                   document.getElementById('dbStatusLabel').textContent = d.dbDescription || '-';
+                  // Banco já configurado e respondendo: painel começa colapsado (só na 1ª carga, sem sobrepor o usuário)
+                  const dbCard = document.getElementById('dbCard');
+                  if (!dbCard.dataset.initialized) {
+                    dbCard.dataset.initialized = '1';
+                    if (d.dbStatus === 'OK' && !dbCard.dataset.userToggled) dbCard.classList.add('collapsed');
+                  }
                   document.getElementById('offlineInfo').textContent = d.offlineBundle
                       ? ('Último pacote: ' + d.offlineBundle) : (d.agentMode === 'offline' ? 'Nenhum pacote importado' : 'Modo online');
                   document.getElementById('dbPending').textContent = (d.dbStatus && d.dbStatus !== 'OK')
@@ -1384,12 +1409,23 @@ public class LocalWebUiServer {
                   if (r.ok) document.getElementById('dbPass').value = '';
                   await loadActivity();
                 }
+                function openOfflineModal() {
+                  document.getElementById('bundleResult').textContent = '';
+                  document.getElementById('offlineModal').classList.remove('hidden');
+                }
+                function closeOfflineModal() {
+                  if (bundleUploading) return;
+                  document.getElementById('offlineModal').classList.add('hidden');
+                }
+                document.addEventListener('keydown', e => { if (e.key === 'Escape') closeOfflineModal(); });
+                let bundleUploading = false;
                 async function uploadBundle() {
                   const input = document.getElementById('bundleFile');
                   const out = document.getElementById('bundleResult');
                   if (!input.files || !input.files.length) { out.textContent = 'Selecione o arquivo .zip do pacote.'; return; }
                   out.textContent = 'Enviando ' + input.files[0].name + '...';
                   document.getElementById('btnBundle').disabled = true;
+                  bundleUploading = true;
                   try {
                     const r = await apiFetch('/api/bundle/import', { method: 'POST', headers: { 'Content-Type': 'application/zip' }, body: input.files[0] });
                     if (!r) return;
@@ -1398,6 +1434,7 @@ public class LocalWebUiServer {
                     if (r.ok) input.value = '';
                     await loadActivity();
                   } finally {
+                    bundleUploading = false;
                     document.getElementById('btnBundle').disabled = false;
                   }
                 }
