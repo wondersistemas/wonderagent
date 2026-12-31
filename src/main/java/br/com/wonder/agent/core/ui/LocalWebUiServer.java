@@ -1044,9 +1044,12 @@ public class LocalWebUiServer {
                 .ok { background:rgba(34,197,94,.18); color:#86efac; border:1px solid rgba(34,197,94,.4); }
                 .warn { background:rgba(245,158,11,.18); color:#fcd34d; border:1px solid rgba(245,158,11,.4); }
                 .err { background:rgba(239,68,68,.18); color:#fca5a5; border:1px solid rgba(239,68,68,.4); }
-                main { max-width:1100px; margin:20px auto; padding:0 16px; display:grid; gap:16px; }
+                main { width:100%; margin:20px 0; padding:0 24px; display:grid; grid-template-columns:minmax(0,1fr); gap:16px; }
+                #authCard { max-width:760px; width:100%; justify-self:center; }
+                pre.log { white-space:pre; word-break:normal; overflow-wrap:normal; max-height:max(340px, calc(100vh - 260px)); tab-size:4; }
+                pre.log.wrap { white-space:pre-wrap; overflow-wrap:anywhere; }
                 .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; }
-                .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; }
+                .card { min-width:0; background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; }
                 .label { font-size:12px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
                 .val { font-size:20px; font-weight:700; margin-top:6px; word-break:break-word; }
                 .sub { font-size:12px; color:var(--muted); margin-top:4px; }
@@ -1055,8 +1058,8 @@ public class LocalWebUiServer {
                 button.sec { background:#334155; }
                 button.danger { background:#dc2626; }
                 button:disabled { opacity:.5; cursor:not-allowed; }
-                input[type="text"].field { background:#020617; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:10px 12px; font-size:13px; min-width:300px; flex:1; }
-                input[type="password"] { background:#020617; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:10px 12px; font-size:13px; min-width:300px; flex:1; }
+                input[type="text"].field { background:#020617; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:10px 12px; font-size:13px; min-width:min(300px,100%); flex:1; }
+                input[type="password"] { background:#020617; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:10px 12px; font-size:13px; min-width:min(300px,100%); flex:1; }
                 pre { background:#020617; border:1px solid var(--border); border-radius:8px; padding:12px; max-height:340px; overflow:auto; font-size:12px; line-height:1.45; margin:8px 0 0; white-space:pre-wrap; word-break:break-word; }
                 .row { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
                 .kv { display:grid; grid-template-columns:180px 1fr; gap:6px 12px; font-size:13px; margin-top:10px; }
@@ -1099,7 +1102,7 @@ public class LocalWebUiServer {
                   <div class="sub" id="authError" style="color:#fca5a5;margin-top:8px;"></div>
                 </div>
 
-                <div id="dashboardContent" class="hidden" style="display:grid;gap:16px;">
+                <div id="dashboardContent" class="hidden" style="display:grid;grid-template-columns:minmax(0,1fr);gap:16px;">
                   <div class="grid">
                     <div class="card"><div class="label">Estado WildFly</div><div class="val" id="runtimeState">-</div><div class="sub" id="serviceMode">-</div></div>
                     <div class="card"><div class="label">Versão WAR</div><div class="val" id="installedVersion">-</div><div class="sub" id="healthDetails">-</div></div>
@@ -1161,11 +1164,12 @@ public class LocalWebUiServer {
                           <option value="1000">1000 linhas</option>
                           <option value="2000">2000 linhas</option>
                         </select>
+                        <label class="sub" style="display:flex;align-items:center;gap:4px;margin:0;"><input type="checkbox" id="logWrap" onchange="applyLogWrap(true)" /> Quebrar linhas</label>
                         <label class="sub" style="display:flex;align-items:center;gap:4px;margin:0;"><input type="checkbox" id="logAuto" /> Auto</label>
                         <button class="sec" onclick="loadLogs()" style="padding:6px 10px;font-size:12px;">Recarregar Logs</button>
                       </div>
                     </div>
-                    <pre id="logBox">Carregando logs...</pre>
+                    <pre id="logBox" class="log">Carregando logs...</pre>
                   </div>
 
                   <div class="card collapsible">
@@ -1321,6 +1325,15 @@ public class LocalWebUiServer {
                   setButtonsDisabled(!!d.busy);
                   document.getElementById('busyLabel').textContent = d.busy ? ('Executando: ' + d.currentAction) : 'Pronto';
                 }
+                // Logs sem quebra de linha por padrão (rolagem horizontal); preferência guardada no navegador
+                const LOG_WRAP_KEY = 'wonderagent_ui_log_wrap';
+                function applyLogWrap(fromUser) {
+                  const cb = document.getElementById('logWrap');
+                  if (fromUser) localStorage.setItem(LOG_WRAP_KEY, cb.checked ? '1' : '0');
+                  else cb.checked = localStorage.getItem(LOG_WRAP_KEY) === '1';
+                  document.getElementById('logBox').classList.toggle('wrap', cb.checked);
+                }
+                applyLogWrap(false);
                 let logSeq = 0;
                 let logShownKey = null;
                 async function loadLogs() {

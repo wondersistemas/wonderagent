@@ -293,7 +293,7 @@ Inicia o painel web local em `http://127.0.0.1:<porta>` em modo interativo (loop
 
 Em desenvolvimento, rode pelo jar JVM: ver [Rodar o jar localmente](../development/building.md#rodar-o-jar-localmente-painel-e-comandos).
 
-O card **Logs** permite escolher a fonte (lista fixa — o painel nunca aceita caminho arbitrário), a quantidade de linhas (200–2000) e atualização automática a cada 5 s:
+O card **Logs** permite escolher a fonte (lista fixa — o painel nunca aceita caminho arbitrário), a quantidade de linhas (200–2000) e atualização automática a cada 5 s. As linhas não são quebradas por padrão (rolagem horizontal, para stack traces e linhas longas do `server.log`); a opção **Quebrar linhas** liga a quebra e fica gravada no navegador:
 
 | Fonte (`/api/logs?source=`) | Arquivo |
 |---|---|
