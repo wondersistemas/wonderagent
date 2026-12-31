@@ -1092,14 +1092,10 @@ public class LocalWebUiServer {
                   <div class="grid">
                     <div class="card"><div class="label">Estado WildFly</div><div class="val" id="runtimeState">-</div><div class="sub" id="serviceMode">-</div></div>
                     <div class="card"><div class="label">Versão WAR</div><div class="val" id="installedVersion">-</div><div class="sub" id="healthDetails">-</div></div>
+                    <div id="extrasCards" style="display:contents;"></div>
                     <div class="card"><div class="label">Versão Banco (Oracle)</div><div class="val" id="dbVersion">-</div><div class="sub">gerenciador.id_versaodb</div></div>
                     <div class="card"><div class="label">JDK WildFly</div><div class="val" id="jdkVersion">-</div><div class="sub">GraalVM provisionada pelo agente</div></div>
                     <div class="card"><div class="label">Versão Agente</div><div class="val" id="agentVersion">-</div><div class="sub" id="pollInterval">-</div></div>
-                  </div>
-
-                  <div class="card hidden" id="extrasCard">
-                    <div class="label">Aplicações adicionais</div>
-                    <div id="extrasList" style="margin-top:8px;"></div>
                   </div>
 
                   <div class="card">
@@ -1246,13 +1242,22 @@ public class LocalWebUiServer {
                   document.getElementById('installedVersion').textContent = d.installedVersion || '(não instalado)';
                   document.getElementById('healthDetails').textContent = d.healthy ? 'Health check OK' : (d.healthDetails || 'Indisponível');
                   const extras = d.extras || [];
-                  document.getElementById('extrasCard').classList.toggle('hidden', extras.length === 0);
-                  document.getElementById('extrasList').replaceChildren(...extras.map(x => {
-                    const el = document.createElement('div');
-                    el.textContent = `${x.artifactId} ${x.version} — ` + (x.healthy ? 'OK'
-                        : x.pending ? (x.details || 'aguardando WildFly') : ('FALHA: ' + (x.details || 'sem detalhes')));
-                    if (!x.healthy) el.style.color = x.pending ? '#94a3b8' : '#fca5a5';
-                    return el;
+                  document.getElementById('extrasCards').replaceChildren(...extras.map(x => {
+                    const card = document.createElement('div');
+                    card.className = 'card';
+                    const label = document.createElement('div');
+                    label.className = 'label';
+                    label.textContent = 'Versão ' + x.artifactId;
+                    const val = document.createElement('div');
+                    val.className = 'val';
+                    val.textContent = x.version || '(não instalado)';
+                    const sub = document.createElement('div');
+                    sub.className = 'sub';
+                    sub.textContent = x.healthy ? 'Health check OK'
+                        : x.pending ? (x.details || 'Aguardando WildFly') : (x.details || 'Indisponível');
+                    if (!x.healthy && !x.pending) sub.style.color = '#fca5a5';
+                    card.append(label, val, sub);
+                    return card;
                   }));
                   document.getElementById('dbVersion').textContent = d.dbVersion || '(não configurado)';
                   document.getElementById('jdkVersion').textContent = d.jdkVersion || '(não gerenciado)';

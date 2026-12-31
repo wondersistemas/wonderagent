@@ -75,9 +75,13 @@ falha acontece termina como falho (`verif_atualizacao` sai com código diferente
 
 A retenção por banco (`AGUARDANDO_BANCO`) vale para todas.
 
+O painel local mostra um card por adicional instalada (`Versão <artifactId>`), ao lado do card "Versão WAR"
+do wnfe: versão do marcador e resultado do health check (`Health check OK`, detalhe em cinza quando aguarda
+o WildFly, ou em vermelho quando falha).
+
 No painel e no `status`, uma adicional cujo deployment não existe é checada contra o `server-state` do
 WildFly: com o servidor parado ou em boot ela aparece em cinza como `aguardando WildFly (...)`, sem
-`FALHA` (o relatório ao central continua com `healthy=false` e o mesmo detalhe). `não encontrado no WildFly`
+indicar falha (o relatório ao central continua com `healthy=false` e o mesmo detalhe). `não encontrado no WildFly`
 só aparece com o servidor `running` e sem o deployment (WAR removido ou marcador `.undeployed`).
 
 ## Limites do isolamento
