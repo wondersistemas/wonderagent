@@ -54,7 +54,7 @@ central via HTTPS e aplica atualizações de forma autônoma.
 
 | Documento | Quando consultar |
 |---|---|
-| [development/building.md](development/building.md) | Build JVM (Linux/Windows), Native Image (Linux para validação, Windows para `.exe`) |
+| [development/building.md](development/building.md) | Build JVM (Linux/Windows), rodar o jar localmente (painel `ui`, WildFly simulado), Native Image (Linux para validação, Windows para `.exe`) |
 | [development/testing.md](development/testing.md) | Estratégia de testes, mocks de driver |
 | [development/adding-a-driver.md](development/adding-a-driver.md) | Passo a passo para implementar novo RuntimeDriver |
 

@@ -291,6 +291,8 @@ Inicia o painel web local em `http://127.0.0.1:<porta>` em modo interativo (loop
 > wonderagent.exe ui --port 9898
 ```
 
+Em desenvolvimento, rode pelo jar JVM: ver [Rodar o jar localmente](../development/building.md#rodar-o-jar-localmente-painel-e-comandos).
+
 O card **Logs** permite escolher a fonte (lista fixa — o painel nunca aceita caminho arbitrário), a quantidade de linhas (200–2000) e atualização automática a cada 5 s:
 
 | Fonte (`/api/logs?source=`) | Arquivo |

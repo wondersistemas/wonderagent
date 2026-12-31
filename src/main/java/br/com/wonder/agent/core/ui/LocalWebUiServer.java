@@ -57,6 +57,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -172,21 +173,9 @@ public class LocalWebUiServer {
 
             InetSocketAddress addr = new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port);
             HttpServer http = HttpServer.create(addr, 16);
-            httpExecutor = Executors.newFixedThreadPool(4, r -> {
-                Thread t = new Thread(r, "wonderagent-ui-http");
-                t.setDaemon(true);
-                return t;
-            });
-            actionExecutor = Executors.newSingleThreadExecutor(r -> {
-                Thread t = new Thread(r, "wonderagent-ui-action");
-                t.setDaemon(true);
-                return t;
-            });
-            statusExecutor = Executors.newSingleThreadExecutor(r -> {
-                Thread t = new Thread(r, "wonderagent-ui-status");
-                t.setDaemon(true);
-                return t;
-            });
+            httpExecutor = Executors.newFixedThreadPool(4, daemonThreads("wonderagent-ui-http"));
+            actionExecutor = Executors.newSingleThreadExecutor(daemonThreads("wonderagent-ui-action"));
+            statusExecutor = Executors.newSingleThreadExecutor(daemonThreads("wonderagent-ui-status"));
             http.setExecutor(httpExecutor);
 
             http.createContext("/", this::handleIndex);
@@ -438,6 +427,22 @@ public class LocalWebUiServer {
         payload.put("jdkVersion", jdkProvisioner != null ? jdkProvisioner.installedVersion().orElse(null) : null);
         payload.put("timestamp", Instant.now().toString());
         return new StatusSnapshot(Collections.unmodifiableMap(payload), System.currentTimeMillis());
+    }
+
+    /**
+     * Fixa o classloader de contexto da aplicação nas threads do painel. As threads são criadas sob
+     * demanda pelo dispatcher do {@code HttpServer}, que no modo JVM não carrega o classloader do
+     * Quarkus: sem isso, um bean criado de forma lazy nelas (ex: {@code AgentIdentity} no comando
+     * {@code ui}) lê uma configuração vazia e a requisição morre sem resposta.
+     */
+    private static ThreadFactory daemonThreads(String name) {
+        ClassLoader appLoader = Thread.currentThread().getContextClassLoader();
+        return r -> {
+            Thread t = new Thread(r, name);
+            t.setDaemon(true);
+            t.setContextClassLoader(appLoader);
+            return t;
+        };
     }
 
     private String currentClientId() {
